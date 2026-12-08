@@ -192,11 +192,11 @@ abbr nmp 'sudo nmap -v -T4 -sC -sV -oA hostname'
 abbr ping 'ping -c 5'
 switch (uname)
     case Darwin
-        abbr pgrep 'pgrep -fil'
-        abbr pkill 'pkill -fil'
+        abbr pg 'pgrep -fil'
+        abbr pk 'pkill -fil'
     case "*"
-        abbr pgrep 'pgrep -fia'
-        abbr pkill 'pkill -fie'
+        abbr pg 'pgrep -fia'
+        abbr pk 'pkill -fie'
 end
 abbr ssh! 'ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null'
 abbr scp! 'scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null'
