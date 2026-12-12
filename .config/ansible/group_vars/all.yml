@@ -49,9 +49,6 @@ ubuntu_packages_cli:
   - bear
   - build-essential
   - libsecret-1-dev
-  - mypy
-  - python3-aiohttp
-  - python3-ipython
   - python3-venv
   - shellcheck
   - shfmt
