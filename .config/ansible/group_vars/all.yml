@@ -16,42 +16,64 @@ install_helix: false
 
 # Ubuntu CLI packages (installed on both headless VMs and desktops)
 ubuntu_packages_cli:
-  - 7zip
-  - bat
-  - bear
-  - build-essential
-  - eza
+  # Shell and terminal
   - fasd
   - fastfetch
-  - fd-find
   - fish
   - fzf
+  - ranger
+  - tealdeer
+  # Files and text
+  - bat
+  - eza
+  - fd-find
   - gdu
+  - jc
+  - jq
+  - neovim
+  - ripgrep
+  # Git and code hosting
+  - gh
   - git
   - git-delta
-  - htop
-  - httpie
-  - iftop
-  - jq
+  - repo
+  - tig
+  - yadm
+  # Compression
+  - 7zip
   - lbzip2
-  - mypy
-  - neovim
-  - nmap
   - p7zip-full
   - pigz
   - pixz
+  - unzip
+  # Build tools and language toolchains
+  - bear
+  - build-essential
+  - cargo
+  - golang-go
+  - libsecret-1-dev
+  - mypy
+  - npm
+  - python3-aiohttp
   - python3-ipython
   - python3-venv
-  - ranger
-  - repo
-  - ripgrep
+  - rustc
   - shellcheck
   - shfmt
-  - tealdeer
-  - tig
   - tree-sitter-cli
-  - unzip
-  - yadm
+  # Networking and remote access
+  - aria2
+  - httpie
+  - iftop
+  - nmap
+  - openssh-server
+  # Containers
+  - docker-ce
+  # System
+  - etckeeper
+  - htop
+  - inotify-tools
+  - libfuse2t64
 
 # tmake / cross-build dependencies
 ubuntu_packages_tmake:
@@ -66,30 +88,66 @@ ubuntu_packages_tmake:
 
 # Desktop-only packages (installed when effective_profile == "desktop")
 ubuntu_packages_desktop:
+  # Desktop environment
   - ubuntu-desktop-minimal
   - ubuntu-restricted-extras
-  - task-chinese-t-desktop
-  - task-chinese-t-gnome-desktop
-  - ibus-table-cangjie3
-  - ibus-table-cangjie5
-  - ibus-table-quick-classic
-  - fonts-cascadia-code
-  - fonts-firacode
-  - fonts-iosevka
-  - fonts-jetbrains-mono
-  - fonts-wqy-microhei
   - flatpak
   - gnome-sushi
   - gparted
   - keyd
   - solaar
+  # Input methods and locale
+  - task-chinese-t-desktop
+  - task-chinese-t-gnome-desktop
+  - ibus-table-cangjie3
+  - ibus-table-cangjie5
+  - ibus-table-quick-classic
+  - ibus-rime
+  - rime-data-cangjie5
+  - rime-data-quick5
+  - language-pack-zh-hant
+  - language-pack-gnome-zh-hant
+  # Fonts
+  - fonts-arphic-uming
+  - fonts-arphic-ukai
+  - fonts-cascadia-code
+  - fonts-firacode
+  - fonts-iosevka
+  - fonts-jetbrains-mono
+  - fonts-noto-cjk
+  - fonts-noto-cjk-extra
+  - fonts-wqy-microhei
+  - fonts-wqy-zenhei
+  # Multimedia and creative apps
+  - ardour
   - celluloid
-  - psensor
+  - digikam
+  - ffmpeg
+  - musescore
+  - tuxguitar
+  # GIS and science
+  - qgis
+  - qgis-plugin-grass
+  # Gaming and compatibility
+  - steam-devices
+  - steam-installer
+  - wine
+  # Hardware, firmware, and diagnostics
+  - ddcutil
+  - efibootmgr
+  - flashrom
   - hardinfo
-  - usbview
-  - nvtop
-  - smartmontools
+  - lm-sensors
+  - msr-tools
   - nvme-cli
+  - nvtop
+  - phoronix-test-suite
+  - psensor
+  - smartmontools
+  - stress-ng
+  - uefitool-cli
+  - usbview
+  - vainfo
 
 # Third-party desktop apps (require ~/.config/apt/sources.list.d/*)
 # Enable with: -e install_thirdparty_desktop_apps=true
