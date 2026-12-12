@@ -1,0 +1,52 @@
+---
+- name: Build desired Ubuntu package list for current profile
+  ansible.builtin.set_fact:
+    _desired_ubuntu_packages: >-
+      {{
+        ubuntu_packages_cli
+        + (ubuntu_packages_tmake if (install_tmake_deps | bool) else [])
+        + (ubuntu_packages_desktop if effective_profile == 'desktop' else [])
+        + (ubuntu_packages_desktop_thirdparty
+           if (effective_profile == 'desktop' and (install_thirdparty_desktop_apps | bool))
+           else [])
+      }}
+
+- name: Filter desired packages against available APT package names
+  ansible.builtin.shell: |
+    set -euo pipefail
+    LC_ALL=C comm -12 \
+      <(apt-cache --generate pkgnames | LC_ALL=C sort -u) \
+      <(printf '%s\n' {{ _desired_ubuntu_packages | unique | map('quote') | join(' ') }} | LC_ALL=C sort -u)
+  args:
+    executable: /bin/bash
+  register: _available_ubuntu_packages
+  changed_when: false
+  check_mode: false
+
+- name: Report unavailable packages (skipped)
+  ansible.builtin.debug:
+    msg: "Skipping unavailable packages on this release: {{ _desired_ubuntu_packages | unique | difference(_available_ubuntu_packages.stdout_lines) }}"
+  when: (_desired_ubuntu_packages | unique | difference(_available_ubuntu_packages.stdout_lines)) | length > 0
+
+- name: Install available Ubuntu packages
+  become: true
+  ansible.builtin.apt:
+    name: "{{ _available_ubuntu_packages.stdout_lines }}"
+    state: present
+  when: (_available_ubuntu_packages.stdout_lines | length) > 0
+
+- name: Check whether bat or batcat is installed
+  ansible.builtin.shell: |
+    command -v bat >/dev/null 2>&1 && echo "bat" || command -v batcat || true
+  register: _bat_check
+  changed_when: false
+  check_mode: false
+
+- name: Symlink batcat to ~/.local/bin/bat on Ubuntu
+  ansible.builtin.file:
+    src: "{{ _bat_check.stdout | trim }}"
+    dest: "{{ local_bin_dir }}/bat"
+    state: link
+  when:
+    - (_bat_check.stdout | trim) != ""
+    - (_bat_check.stdout | trim) != "bat"

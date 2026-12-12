@@ -1,0 +1,146 @@
+---
+- name: Determine dpkg architecture and distro metadata
+  ansible.builtin.set_fact:
+    apt_distro: "{{ ansible_facts['distribution'] | lower }}"
+    apt_codename: "{{ ansible_facts['distribution_release'] }}"
+    apt_arch: >-
+      {{
+        {
+          'x86_64': 'amd64',
+          'aarch64': 'arm64',
+          'arm64': 'arm64',
+          'armv7l': 'armhf',
+          'i386': 'i386',
+          'i686': 'i386'
+        }.get(ansible_facts['architecture'], ansible_facts['architecture'])
+      }}
+
+- name: Configure Ubuntu APT mirror (corporate / regional)
+  when:
+    - configure_apt_mirrors | bool
+    - apt_distro == "ubuntu"
+  block:
+    - name: Check DNS search domains for corporate mirror
+      ansible.builtin.command: resolvectl domain
+      register: _resolvectl_domain
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Check country code if not on corporate domain
+      ansible.builtin.shell: |
+        curl -fsS --max-time 3 "https://ipinfo.io/$(curl -fsS --max-time 3 ifconfig.me)/country"
+      register: _geo_country
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when: "'nvidia.com' not in (_resolvectl_domain.stdout | default(''))"
+
+    - name: Determine mirror URLs
+      ansible.builtin.set_fact:
+        _apt_mirror_amd64: >-
+          {{
+            'https://urm.nvidia.com/artifactory/ubuntu-remote/'
+            if 'nvidia.com' in (_resolvectl_domain.stdout | default(''))
+            else ('http://mirror.twds.com.tw/ubuntu/'
+                  if (_geo_country.stdout | default('') | trim) == 'TW'
+                  else '')
+          }}
+        _apt_mirror_arm64: >-
+          {{
+            'https://mirror.twds.com.tw/ubuntu-ports/'
+            if ('nvidia.com' not in (_resolvectl_domain.stdout | default(''))
+                and (_geo_country.stdout | default('') | trim) == 'TW')
+            else ''
+          }}
+
+    - name: Check whether DEB822 ubuntu.sources exists
+      ansible.builtin.stat:
+        path: /etc/apt/sources.list.d/ubuntu.sources
+      register: _ubuntu_deb822
+
+    - name: Set primary Ubuntu sources path
+      ansible.builtin.set_fact:
+        _ubuntu_sources_path: "{{ '/etc/apt/sources.list.d/ubuntu.sources' if _ubuntu_deb822.stat.exists else '/etc/apt/sources.list' }}"
+
+    - name: Rewrite amd64 Ubuntu mirror
+      become: true
+      ansible.builtin.replace:
+        path: "{{ _ubuntu_sources_path }}"
+        regexp: 'http://(archive|security)\.ubuntu\.com/ubuntu/?'
+        replace: "{{ _apt_mirror_amd64 }}"
+      register: _mirror_amd64_changed
+      when:
+        - apt_arch == "amd64"
+        - _apt_mirror_amd64 | length > 0
+
+    - name: Rewrite arm64 Ubuntu mirror
+      become: true
+      ansible.builtin.replace:
+        path: "{{ _ubuntu_sources_path }}"
+        regexp: 'http://ports\.ubuntu\.com/ubuntu-ports/?'
+        replace: "{{ _apt_mirror_arm64 }}"
+      register: _mirror_arm64_changed
+      when:
+        - apt_arch == "arm64"
+        - _apt_mirror_arm64 | length > 0
+
+- name: Find custom APT keyrings in dotfiles
+  ansible.builtin.find:
+    paths: "{{ target_home }}/.config/apt/keyrings"
+    file_type: file
+  register: _apt_keyrings
+  failed_when: false
+
+- name: Install custom APT keyrings to /usr/share/keyrings
+  become: true
+  ansible.builtin.copy:
+    src: "{{ item.path }}"
+    dest: "/usr/share/keyrings/{{ item.path | basename }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop: "{{ _apt_keyrings.files | default([]) }}"
+  loop_control:
+    label: "{{ item.path | basename }}"
+  register: _keyrings_copied
+
+- name: Find custom APT source templates in dotfiles
+  ansible.builtin.find:
+    paths: "{{ target_home }}/.config/apt/sources.list.d"
+    file_type: file
+  register: _apt_source_files
+  failed_when: false
+
+- name: Render custom APT sources with envsubst
+  ansible.builtin.shell: |
+    envsubst < {{ item.path | quote }}
+  environment:
+    distro: "{{ apt_distro }}"
+    codename: "{{ apt_codename }}"
+    arch: "{{ apt_arch }}"
+  loop: "{{ _apt_source_files.files | default([]) }}"
+  loop_control:
+    label: "{{ item.path | basename }}"
+  register: _rendered_sources
+  changed_when: false
+  check_mode: false
+
+- name: Install rendered APT sources to /etc/apt/sources.list.d
+  become: true
+  ansible.builtin.copy:
+    content: "{{ item.stdout }}\n"
+    dest: "/etc/apt/sources.list.d/{{ item.item.path | basename }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop: "{{ _rendered_sources.results | default([]) }}"
+  loop_control:
+    label: "{{ item.item.path | basename }}"
+  register: _sources_copied
+
+- name: Update APT cache
+  become: true
+  ansible.builtin.apt:
+    update_cache: true
+    cache_valid_time: "{{ 0 if (_mirror_amd64_changed.changed | default(false) or _mirror_arm64_changed.changed | default(false) or _keyrings_copied.changed | default(false) or _sources_copied.changed | default(false)) else 3600 }}"

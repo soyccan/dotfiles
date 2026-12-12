@@ -1,3 +1,94 @@
-Configurations are updated very frequently, so put them in this branch `in-use`
+# dotfiles
 
-Not until a significant update will this branch be merged into master
+Personal dotfiles, plus a single-command bootstrap for Ubuntu desktops, headless VMs, and macOS.
+
+- Dotfiles are managed with [yadm](https://yadm.io/).
+- Packages and system setup are managed with [Ansible](https://docs.ansible.com/) (`ansible-pull`-style, runs locally).
+- The default branch is `yadm`. The bootstrap script clones this branch unless `DOTFILES_BRANCH` is set.
+
+## Quick start
+
+On a new machine (needs `curl` and `sudo`):
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/soyccan/dotfiles/refs/heads/yadm/.config/yadm/bootstrap)
+```
+
+The script will:
+
+1. Install `yadm` (apt, Homebrew, or the upstream script) and clone this repo, or pull if it already exists.
+2. Install `ansible-core` (apt or Homebrew).
+3. Run `~/.config/ansible/local.yml` against localhost.
+
+It is idempotent, so you can run it again at any time.
+
+## Options
+
+Environment variables:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `DOTFILES_REPO` | `https://github.com/soyccan/dotfiles.git` | Dotfiles repository to clone |
+| `DOTFILES_BRANCH` | `yadm` | Branch to clone |
+| `ANSIBLE_TAGS` | (all) | Run only the given tags, e.g. `tools` |
+| `ANSIBLE_EXTRA_ARGS` | (empty) | Extra arguments passed to `ansible-playbook` |
+
+Any arguments given to `bootstrap` are passed to `ansible-playbook`:
+
+```bash
+~/.config/yadm/bootstrap --check --diff                       # dry run
+~/.config/yadm/bootstrap -e profile=headless                  # force headless profile
+~/.config/yadm/bootstrap -e profile=desktop \
+    -e install_thirdparty_desktop_apps=true                   # desktop + third-party apps
+ANSIBLE_TAGS=tools ~/.config/yadm/bootstrap                   # only GitHub-released CLI tools
+```
+
+Tags: `apt`, `apt_sources`, `packages`, `ubuntu`, `macos`, `tools`, `common_tools`, `system`, `docker`, `shell`, `ufw`.
+
+## Profiles
+
+`profile` defaults to `auto`:
+
+- `desktop` if `ubuntu-desktop-minimal` is installed.
+- `headless` otherwise.
+
+Desktop-only packages and third-party apps are set in `group_vars/all.yml`.
+
+## Layout
+
+```text
+~/.config/yadm/bootstrap          bootstrap entry point
+~/.config/ansible/
+├── ansible.cfg
+├── inventory.ini                 localhost (local connection)
+├── local.yml                     main playbook
+├── group_vars/all.yml            package lists, feature toggles, tool fallback versions
+└── roles/
+    ├── apt_sources/              mirror selection, keyrings, sources.list.d (envsubst)
+    ├── packages_ubuntu/          apt packages, filtered by availability on this release
+    ├── packages_macos/           Homebrew packages
+    ├── common_tools/             GitHub-released CLI tools, uv tools
+    └── system_config/            docker group, fish as login shell, optional UFW + Docker rules
+```
+
+## Adding packages or tools
+
+- apt packages: add them to `ubuntu_packages_cli`, `ubuntu_packages_desktop`, or `ubuntu_packages_desktop_thirdparty` in `group_vars/all.yml`.
+- Homebrew packages: add them to `macos_packages`.
+- GitHub-released tools: add an entry to `_github_tools` in `roles/common_tools/tasks/main.yml` and a fallback version to `tool_fallback_versions`.
+- Third-party apt repositories: add the `.sources` or `.list` file and keyring under `~/.config/apt/`. They are rendered and installed automatically.
+
+## Checks
+
+```bash
+cd ~/.config/ansible
+ansible-playbook -i inventory.ini local.yml --syntax-check
+ansible-playbook -i inventory.ini local.yml --check --diff
+```
+
+## Notes
+
+- Ubuntu steps use `sudo`. Passwordless sudo is detected; otherwise Ansible prompts for the password.
+- Packages missing from the current Ubuntu release are skipped and reported, not treated as errors.
+- UFW + Docker rules are opt-in (`configure_ufw_docker: true`).
+- Some toggles in `group_vars/all.yml` control mirror selection, Docker group membership, and the fish login shell.

@@ -1,0 +1,60 @@
+---
+- name: Workstation and VM bootstrap
+  hosts: local
+  gather_facts: true
+
+  pre_tasks:
+    - name: Detect whether this host is a desktop environment
+      ansible.builtin.shell: |
+        dpkg-query -W -f='${Status}' ubuntu-desktop-minimal 2>/dev/null | grep -q 'install ok installed'
+      register: _desktop_pkg_check
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when:
+        - profile == "auto"
+        - ansible_facts['os_family'] == "Debian"
+      tags: [always]
+
+    - name: Resolve effective profile
+      ansible.builtin.set_fact:
+        effective_profile: >-
+          {{
+            profile if profile != 'auto'
+            else ('desktop' if (ansible_facts['os_family'] == 'Debian' and (_desktop_pkg_check.rc | default(1)) == 0)
+                  else 'headless')
+          }}
+        target_user: "{{ lookup('env', 'USER') }}"
+        target_home: "{{ lookup('env', 'HOME') }}"
+        local_bin_dir: "{{ lookup('env', 'HOME') }}/.local/bin"
+      tags: [always]
+
+    - name: Show resolved target info
+      ansible.builtin.debug:
+        msg: "Host={{ ansible_facts['hostname'] }} OS={{ ansible_facts['distribution'] }} {{ ansible_facts['distribution_release'] | default('') }} Arch={{ ansible_facts['architecture'] }} Profile={{ effective_profile }}"
+      tags: [always]
+
+    - name: Ensure ~/.local/bin exists
+      ansible.builtin.file:
+        path: "{{ local_bin_dir }}"
+        state: directory
+      tags: [always]
+
+  roles:
+    - role: apt_sources
+      when: ansible_facts['os_family'] == "Debian"
+      tags: [apt, apt_sources, packages]
+
+    - role: packages_ubuntu
+      when: ansible_facts['os_family'] == "Debian"
+      tags: [packages, ubuntu]
+
+    - role: packages_macos
+      when: ansible_facts['os_family'] == "Darwin"
+      tags: [packages, macos]
+
+    - role: common_tools
+      tags: [tools, common_tools]
+
+    - role: system_config
+      tags: [system, docker, shell, ufw]

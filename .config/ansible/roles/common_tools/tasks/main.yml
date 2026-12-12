@@ -1,0 +1,121 @@
+---
+- name: Set OS and architecture facts for GitHub release downloads
+  ansible.builtin.set_fact:
+    _os_lower: "{{ ansible_facts['system'] | lower }}"
+    _arch_uname: "{{ ansible_facts['architecture'] }}"
+    _arch_deb: >-
+      {{
+        {
+          'x86_64': 'amd64',
+          'aarch64': 'arm64',
+          'arm64': 'arm64',
+          'armv7l': 'armhf'
+        }.get(ansible_facts['architecture'], ansible_facts['architecture'])
+      }}
+    _just_arch: "{{ 'aarch64' if ansible_facts['architecture'] in ['arm64', 'aarch64'] else ansible_facts['architecture'] }}"
+    _just_platform: "{{ 'apple-darwin' if ansible_facts['system'] == 'Darwin' else 'unknown-linux-musl' }}"
+
+- name: Define GitHub-released CLI tools
+  ansible.builtin.set_fact:
+    _github_tools:
+      - name: jj
+        repo: jj-vcs/jj
+        version_cmd: "jj --version"
+        install_cmd: >-
+          curl -fsSL "https://github.com/jj-vcs/jj/releases/download/v${ver}/jj-v${ver}-{{ _arch_uname }}-unknown-linux-musl.tar.gz"
+          | tar -C "{{ local_bin_dir }}" -xzf - ./jj
+        linux_only: true
+      - name: just
+        repo: casey/just
+        version_cmd: "just --version"
+        install_cmd: >-
+          curl -fsSL "https://github.com/casey/just/releases/download/${ver}/just-${ver}-{{ _just_arch }}-{{ _just_platform }}.tar.gz"
+          | tar -C "{{ local_bin_dir }}" -xzf - just
+        linux_only: false
+      - name: lazydocker
+        repo: jesseduffield/lazydocker
+        version_cmd: "lazydocker --version"
+        install_cmd: >-
+          curl -fsSL "https://github.com/jesseduffield/lazydocker/releases/download/v${ver}/lazydocker_${ver}_{{ _os_lower }}_{{ _arch_uname }}.tar.gz"
+          | tar -C "{{ local_bin_dir }}" -xzf - lazydocker
+        linux_only: false
+      - name: lazygit
+        repo: jesseduffield/lazygit
+        version_cmd: "lazygit --version"
+        install_cmd: >-
+          curl -fsSL "https://github.com/jesseduffield/lazygit/releases/download/v${ver}/lazygit_${ver}_{{ _os_lower }}_{{ _arch_uname }}.tar.gz"
+          | tar -C "{{ local_bin_dir }}" -xzf - lazygit
+        linux_only: false
+      - name: starship
+        repo: starship/starship
+        version_cmd: "starship --version"
+        install_cmd: >-
+          sh <(curl -fsSL https://starship.rs/install.sh) --yes --bin-dir "{{ local_bin_dir }}"
+        linux_only: false
+      - name: uv
+        repo: astral-sh/uv
+        version_cmd: "uv --version"
+        install_cmd: >-
+          sh <(curl -fsSL https://astral.sh/uv/install.sh)
+        linux_only: false
+      - name: yq
+        repo: mikefarah/yq
+        version_cmd: "yq --version"
+        install_cmd: >-
+          curl -fsSL "https://github.com/mikefarah/yq/releases/download/v${ver}/yq_{{ _os_lower }}_{{ _arch_deb }}" -o "{{ local_bin_dir }}/yq"
+          && chmod +x "{{ local_bin_dir }}/yq"
+        linux_only: false
+      - name: zoxide
+        repo: ajeetdsouza/zoxide
+        version_cmd: "zoxide --version"
+        install_cmd: >-
+          sh <(curl -fsSL https://raw.githubusercontent.com/ajeetdsouza/zoxide/main/install.sh)
+        linux_only: false
+
+- name: Check installed vs latest versions of GitHub CLI tools
+  ansible.builtin.shell: |
+    set -euo pipefail
+    export PATH="{{ local_bin_dir }}:${PATH}"
+    ver=$(curl -fsSL --max-time 10 "https://api.github.com/repos/{{ item.repo }}/releases/latest" \
+      | perl -ne 'print $1 if /"tag_name":\s*"v?(.*?)"/' 2>/dev/null || true)
+    ver="${ver:-{{ tool_fallback_versions[item.name] }}}"
+    cur=$({{ item.version_cmd }} 2>/dev/null || true)
+    if [[ "${cur}" == *"${ver}"* ]]; then
+      echo "UP_TO_DATE ${ver}"
+    else
+      echo "NEEDS_INSTALL ${ver}"
+    fi
+  args:
+    executable: /bin/bash
+  loop: "{{ _github_tools }}"
+  loop_control:
+    label: "{{ item.name }}"
+  when: not item.linux_only or ansible_facts['system'] == 'Linux'
+  register: _tool_checks
+  changed_when: false
+  check_mode: false
+  failed_when: false
+
+- name: Install or update outdated GitHub CLI tools into ~/.local/bin
+  ansible.builtin.shell: |
+    set -euo pipefail
+    export PATH="{{ local_bin_dir }}:${PATH}"
+    ver="{{ (item.stdout | default('') | trim).split(' ')[1] }}"
+    {{ item.item.install_cmd }}
+  args:
+    executable: /bin/bash
+  loop: "{{ _tool_checks.results | default([]) }}"
+  loop_control:
+    label: "{{ item.item.name }}"
+  when:
+    - not (item.skipped | default(false))
+    - "'NEEDS_INSTALL ' in (item.stdout | default(''))"
+  failed_when: false
+
+- name: Install Python CLI tools via uv
+  ansible.builtin.command: "{{ local_bin_dir }}/uv tool install {{ item }}"
+  loop: "{{ uv_tools | default([]) }}"
+  register: _uv_tool_install
+  changed_when: "'Installed ' in (_uv_tool_install.stderr | default('')) or 'Installed ' in (_uv_tool_install.stdout | default(''))"
+  failed_when: false
+  when: (uv_tools | default([])) | length > 0

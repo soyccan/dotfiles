@@ -1,0 +1,148 @@
+---
+# Profile: "auto" (detects ubuntu-desktop-minimal), "headless", or "desktop"
+# Override on CLI with: -e profile=desktop  or  -e profile=headless
+profile: "auto"
+
+# Optional feature toggles
+configure_apt_mirrors: true
+configure_docker_group: true
+configure_fish_shell: true
+configure_ufw_docker: false
+install_tmake_deps: true
+install_thirdparty_desktop_apps: false
+
+# Ubuntu CLI packages (installed on both headless VMs and desktops)
+ubuntu_packages_cli:
+  - 7zip
+  - bat
+  - bear
+  - build-essential
+  - eza
+  - fasd
+  - fastfetch
+  - fd-find
+  - fish
+  - fzf
+  - gdu
+  - git
+  - git-delta
+  - htop
+  - httpie
+  - iftop
+  - jq
+  - lbzip2
+  - mypy
+  - neovim
+  - nmap
+  - p7zip-full
+  - pigz
+  - pixz
+  - python3-ipython
+  - python3-venv
+  - ranger
+  - repo
+  - ripgrep
+  - shellcheck
+  - shfmt
+  - tealdeer
+  - tig
+  - tree-sitter-cli
+  - unzip
+  - yadm
+
+# tmake / cross-build dependencies
+ubuntu_packages_tmake:
+  - binfmt-support
+  - debhelper
+  - libssl-dev
+  - python3-dev
+  - qemu-user-binfmt
+  - qemu-user-static
+  - swig
+  - zstd
+
+# Desktop-only packages (installed when effective_profile == "desktop")
+ubuntu_packages_desktop:
+  - ubuntu-desktop-minimal
+  - ubuntu-restricted-extras
+  - task-chinese-t-desktop
+  - task-chinese-t-gnome-desktop
+  - ibus-table-cangjie3
+  - ibus-table-cangjie5
+  - ibus-table-quick-classic
+  - fonts-cascadia-code
+  - fonts-firacode
+  - fonts-iosevka
+  - fonts-jetbrains-mono
+  - fonts-wqy-microhei
+  - flatpak
+  - gnome-sushi
+  - gparted
+  - keyd
+  - solaar
+  - celluloid
+  - psensor
+  - hardinfo
+  - usbview
+  - nvtop
+  - smartmontools
+  - nvme-cli
+
+# Third-party desktop apps (require ~/.config/apt/sources.list.d/*)
+# Enable with: -e install_thirdparty_desktop_apps=true
+ubuntu_packages_desktop_thirdparty:
+  - brave-browser
+  - cursor
+  - ghostty
+  - claude-desktop
+  - chatgpt
+  - dropbox
+
+# macOS Homebrew packages
+macos_packages:
+  - bat
+  - bear
+  - coreutils
+  - eza
+  - fastfetch
+  - fd
+  - fish
+  - fzf
+  - gdu
+  - git
+  - git-delta
+  - htop
+  - iftop
+  - jq
+  - lazydocker
+  - lazygit
+  - neovim
+  - nmap
+  - python3
+  - ranger
+  - repo
+  - ripgrep
+  - shfmt
+  - starship
+  - tealdeer
+  - unzip
+  - uv
+  - yadm
+  - zoxide
+
+# Fallback versions for GitHub-released CLI tools (used if GitHub API is unreachable)
+tool_fallback_versions:
+  jj: "0.42.0"
+  just: "1.45.0"
+  lazydocker: "0.24.2"
+  lazygit: "0.57.0"
+  starship: "1.24.1"
+  uv: "0.9.18"
+  yq: "4.53.3"
+  zoxide: "0.9.8"
+
+# Python CLI tools installed via `uv tool install`
+uv_tools: []
+#  - pre-commit
+#  - ruff
+#  - shell-gpt

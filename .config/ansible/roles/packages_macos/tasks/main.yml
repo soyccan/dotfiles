@@ -1,0 +1,13 @@
+---
+- name: Check installed Homebrew formulae
+  ansible.builtin.command: brew list --formula
+  register: _brew_installed
+  changed_when: false
+  check_mode: false
+
+- name: Install missing macOS packages via Homebrew
+  ansible.builtin.command: "brew install {{ item }}"
+  loop: "{{ macos_packages | difference(_brew_installed.stdout_lines) }}"
+  register: _brew_install
+  failed_when: false
+  changed_when: _brew_install.rc == 0

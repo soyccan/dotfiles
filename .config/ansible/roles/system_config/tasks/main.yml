@@ -1,0 +1,85 @@
+---
+- name: Configure Docker group membership
+  when:
+    - configure_docker_group | bool
+    - ansible_facts['system'] == "Linux"
+  tags: [docker]
+  block:
+    - name: Check whether docker binary and docker group exist
+      ansible.builtin.shell: |
+        command -v docker >/dev/null 2>&1 && getent group docker >/dev/null 2>&1
+      register: _docker_present
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Add user to docker group
+      become: true
+      ansible.builtin.user:
+        name: "{{ target_user }}"
+        groups: docker
+        append: true
+      when: _docker_present.rc == 0
+
+- name: Configure Fish as default login shell on Linux
+  when:
+    - configure_fish_shell | bool
+    - ansible_facts['system'] == "Linux"
+  tags: [shell]
+  block:
+    - name: Check whether /usr/bin/fish exists
+      ansible.builtin.stat:
+        path: /usr/bin/fish
+      register: _fish_bin
+
+    - name: Set default shell to /usr/bin/fish
+      become: true
+      ansible.builtin.user:
+        name: "{{ target_user }}"
+        shell: /usr/bin/fish
+      when: _fish_bin.stat.exists
+
+- name: Configure UFW + Docker integration (opt-in)
+  when:
+    - configure_ufw_docker | bool
+    - ansible_facts['os_family'] == "Debian"
+  tags: [ufw]
+  block:
+    - name: Check whether ufw is installed
+      ansible.builtin.command: command -v ufw
+      register: _ufw_present
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Add UFW + Docker rules to /etc/ufw/after.rules
+      become: true
+      ansible.builtin.blockinfile:
+        path: /etc/ufw/after.rules
+        marker: "# {mark} UFW AND DOCKER"
+        block: |
+          *filter
+          :ufw-user-forward - [0:0]
+          :ufw-docker-logging-deny - [0:0]
+          :DOCKER-USER - [0:0]
+
+          # allow traffic within the same bridge
+          -A DOCKER-USER -m physdev --physdev-is-bridged -j RETURN
+
+          # consult ufw forward rules
+          -A DOCKER-USER -j ufw-user-forward
+
+          -A DOCKER-USER -p udp -m udp --sport 53 --dport 1024:65535 -j RETURN
+
+          -A DOCKER-USER -j ufw-docker-logging-deny -p tcp -m tcp --tcp-flags FIN,SYN,RST,ACK SYN -d 192.168.0.0/16
+          -A DOCKER-USER -j ufw-docker-logging-deny -p tcp -m tcp --tcp-flags FIN,SYN,RST,ACK SYN -d 10.0.0.0/8
+          -A DOCKER-USER -j ufw-docker-logging-deny -p tcp -m tcp --tcp-flags FIN,SYN,RST,ACK SYN -d 172.16.0.0/12
+          -A DOCKER-USER -j ufw-docker-logging-deny -p udp -m udp --dport 0:32767 -d 192.168.0.0/16
+          -A DOCKER-USER -j ufw-docker-logging-deny -p udp -m udp --dport 0:32767 -d 10.0.0.0/8
+          -A DOCKER-USER -j ufw-docker-logging-deny -p udp -m udp --dport 0:32767 -d 172.16.0.0/12
+
+          -A ufw-docker-logging-deny -m limit --limit 3/min --limit-burst 10 -j LOG --log-prefix "[UFW DOCKER BLOCK] "
+          -A ufw-docker-logging-deny -j DROP
+
+          COMMIT
+      when: _ufw_present.rc == 0
