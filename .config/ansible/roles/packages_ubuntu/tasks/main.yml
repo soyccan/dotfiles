@@ -52,19 +52,3 @@
       loop: "{{ _apt_fallback.results | selectattr('failed', 'defined') | selectattr('failed', 'equalto', true) | list }}"
       loop_control:
         label: "{{ item.item }}"
-
-- name: Check whether bat or batcat is installed
-  ansible.builtin.shell: |
-    command -v bat >/dev/null 2>&1 && echo "bat" || command -v batcat || true
-  register: _bat_check
-  changed_when: false
-  check_mode: false
-
-- name: Symlink batcat to ~/.local/bin/bat on Ubuntu
-  ansible.builtin.file:
-    src: "{{ _bat_check.stdout | trim }}"
-    dest: "{{ local_bin_dir }}/bat"
-    state: link
-  when:
-    - (_bat_check.stdout | trim) != ""
-    - (_bat_check.stdout | trim) != "bat"
