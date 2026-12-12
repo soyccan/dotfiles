@@ -16,22 +16,21 @@ install_helix: false
 
 # Ubuntu CLI packages (installed on both headless VMs and desktops)
 ubuntu_packages_cli:
-  # Shell and terminal
-  - fasd
-  - fastfetch
-  - fish
-  - fzf
-  - ranger
-  - tealdeer
-  # Files and text
+  # Shell, terminal, files, and text
   - bat
   - eza
+  - fasd
+  - fastfetch
   - fd-find
+  - fish
+  - fzf
   - gdu
   - jc
   - jq
   - neovim
+  - ranger
   - ripgrep
+  - tealdeer
   # Git and code hosting
   - gh
   - git
