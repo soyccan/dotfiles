@@ -14,12 +14,20 @@
       check_mode: false
 
     - name: Add user to docker group
-      become: true
-      ansible.builtin.user:
-        name: "{{ target_user }}"
-        groups: docker
-        append: true
       when: _docker_present.rc == 0
+      block:
+        - name: Append target user to the docker group
+          become: true
+          ansible.builtin.user:
+            name: "{{ target_user }}"
+            groups: docker
+            append: true
+      rescue:
+        # Accounts from LDAP/SSSD are not in /etc/passwd and usermod may fail.
+        # Keep going, as the previous script did with `|| true`.
+        - name: Warn that docker group membership could not be set
+          ansible.builtin.debug:
+            msg: "WARNING: could not add {{ target_user }} to the docker group; add it manually if needed."
 
 - name: Configure Fish as default login shell on Linux
   when:
@@ -33,11 +41,17 @@
       register: _fish_bin
 
     - name: Set default shell to /usr/bin/fish
-      become: true
-      ansible.builtin.user:
-        name: "{{ target_user }}"
-        shell: /usr/bin/fish
       when: _fish_bin.stat.exists
+      block:
+        - name: Change login shell of target user to fish
+          become: true
+          ansible.builtin.user:
+            name: "{{ target_user }}"
+            shell: /usr/bin/fish
+      rescue:
+        - name: Warn that the login shell could not be changed
+          ansible.builtin.debug:
+            msg: "WARNING: could not set /usr/bin/fish as the login shell for {{ target_user }}."
 
 - name: Configure UFW + Docker integration (opt-in)
   when:
@@ -46,13 +60,44 @@
   tags: [ufw]
   block:
     - name: Check whether ufw is installed
-      ansible.builtin.command: command -v ufw
-      register: _ufw_present
-      changed_when: false
-      failed_when: false
-      check_mode: false
+      ansible.builtin.stat:
+        path: /usr/sbin/ufw
+      register: _ufw_bin
+
+    - name: Install UFW application profiles
+      when: _ufw_bin.stat.exists
+      block:
+        # The temporary clone lives under /tmp only, so it runs even in check mode.
+        - name: Create temporary directory for UFW application profiles
+          ansible.builtin.tempfile:
+            state: directory
+          register: _ufw_tmp
+          check_mode: false
+
+        - name: Clone ufw-application-profiles
+          ansible.builtin.git:
+            repo: https://github.com/ageis/ufw-application-profiles
+            dest: "{{ _ufw_tmp.path }}"
+            depth: 1
+            version: HEAD
+          check_mode: false
+
+        - name: Copy application profiles without overwriting existing ones
+          become: true
+          ansible.builtin.copy:
+            src: "{{ _ufw_tmp.path }}/applications.d/"
+            dest: /etc/ufw/applications.d/
+            remote_src: true
+            force: false
+
+        - name: Remove temporary clone
+          ansible.builtin.file:
+            path: "{{ _ufw_tmp.path }}"
+            state: absent
+          check_mode: false
 
     - name: Add UFW + Docker rules to /etc/ufw/after.rules
+      when: _ufw_bin.stat.exists
       become: true
       ansible.builtin.blockinfile:
         path: /etc/ufw/after.rules
@@ -82,4 +127,3 @@
           -A ufw-docker-logging-deny -j DROP
 
           COMMIT
-      when: _ufw_present.rc == 0

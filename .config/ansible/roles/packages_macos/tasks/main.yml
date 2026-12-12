@@ -1,13 +1,41 @@
 ---
-- name: Check installed Homebrew formulae
-  ansible.builtin.command: brew list --formula
-  register: _brew_installed
+- name: Check whether Homebrew is available
+  ansible.builtin.shell: command -v brew
+  environment:
+    PATH: "/opt/homebrew/bin:/usr/local/bin:{{ ansible_env.PATH }}"
+  register: _brew_bin
   changed_when: false
+  failed_when: false
   check_mode: false
 
+- name: Warn and skip macOS packages when Homebrew is missing
+  ansible.builtin.debug:
+    msg: "WARNING: Homebrew not found; skipping macOS packages. Install it from https://brew.sh and re-run."
+  when: _brew_bin.rc != 0
+
 - name: Install missing macOS packages via Homebrew
-  ansible.builtin.command: "brew install {{ item }}"
-  loop: "{{ macos_packages | difference(_brew_installed.stdout_lines) }}"
-  register: _brew_install
-  failed_when: false
-  changed_when: _brew_install.rc == 0
+  when: _brew_bin.rc == 0
+  environment:
+    PATH: "/opt/homebrew/bin:/usr/local/bin:{{ ansible_env.PATH }}"
+  block:
+    - name: Check installed Homebrew formulae
+      ansible.builtin.command: brew list --formula
+      register: _brew_installed
+      changed_when: false
+      check_mode: false
+
+    - name: Install missing formulae
+      ansible.builtin.command: "brew install {{ item }}"
+      loop: "{{ macos_packages | difference(_brew_installed.stdout_lines) }}"
+      register: _brew_install
+      # `brew install` on an already-installed formula (e.g. the python3 alias,
+      # which `brew list` does not report by name) prints "already installed".
+      changed_when: "'already installed' not in ((_brew_install.stdout | default('')) ~ (_brew_install.stderr | default('')))"
+      failed_when: false
+
+    - name: Report Homebrew formulae that failed to install
+      ansible.builtin.debug:
+        msg: "WARNING: failed to install {{ item.item }}: {{ (item.stderr_lines | default(['unknown error'])) | last }}"
+      loop: "{{ _brew_install.results | selectattr('rc', 'ne', 0) | list }}"
+      loop_control:
+        label: "{{ item.item }}"

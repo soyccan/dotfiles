@@ -57,4 +57,4 @@
       tags: [tools, common_tools]
 
     - role: system_config
-      tags: [system, docker, shell, ufw]
+      tags: [system]

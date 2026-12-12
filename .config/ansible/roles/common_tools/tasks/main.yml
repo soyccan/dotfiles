@@ -110,7 +110,16 @@
   when:
     - not (item.skipped | default(false))
     - "'NEEDS_INSTALL ' in (item.stdout | default(''))"
+  register: _tool_install
+  changed_when: true
   failed_when: false
+
+- name: Report GitHub CLI tools that failed to install
+  ansible.builtin.debug:
+    msg: "WARNING: failed to install {{ item.item.item.name }}: {{ (item.stderr_lines | default(['unknown error'])) | last }}"
+  loop: "{{ _tool_install.results | default([]) | selectattr('rc', 'defined') | selectattr('rc', 'ne', 0) | list }}"
+  loop_control:
+    label: "{{ item.item.item.name }}"
 
 - name: Install Python CLI tools via uv
   ansible.builtin.command: "{{ local_bin_dir }}/uv tool install {{ item }}"
