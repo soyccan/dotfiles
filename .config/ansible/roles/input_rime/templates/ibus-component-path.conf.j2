@@ -1,0 +1,6 @@
+# Managed by Ansible (roles/input_rime).
+# Make the IBus session daemon read the user-level component directory first,
+# so the Rime component override in ~/.local/share/ibus/component takes effect.
+# The system directory stays in the list, so other engines still load.
+[Service]
+Environment=IBUS_COMPONENT_PATH={{ target_home }}/.local/share/ibus/component:/usr/share/ibus/component

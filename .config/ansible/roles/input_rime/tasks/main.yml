@@ -2,6 +2,14 @@
 # Packages (ibus-rime, rime-data-cangjie5, rime-data-quick5) are installed by
 # the packages_ubuntu role via group_vars/all.yml (ubuntu_packages_desktop).
 # ~/.config/ibus/rime/default.custom.yaml is tracked by yadm, not generated here.
+#
+# /usr/share is never modified. The IBus session daemon is pointed at a user
+# component directory (IBUS_COMPONENT_PATH via a systemd user drop-in), which
+# holds a copy of the ibus-rime component with layout "us".
+#
+# Why: the ibus-rime component declares layout "default", so GNOME keeps the
+# previously active XKB layout (e.g. us+dvorak) when switching to Rime. The
+# ibus-table engines declare "us", which is why they do not have this problem.
 
 - name: Ensure Rime user config directory exists
   ansible.builtin.file:
@@ -27,6 +35,57 @@
     executable: /bin/bash
   register: _rime_deploy
   changed_when: "'DEPLOYED' in _rime_deploy.stdout"
+  tags: [rime]
+
+- name: Ensure user IBus component directory exists
+  ansible.builtin.file:
+    path: "{{ target_home }}/.local/share/ibus/component"
+    state: directory
+  tags: [rime]
+
+# Generated from the packaged component on every run, so package upgrades to
+# ibus-rime are picked up automatically. Only the layout line is changed.
+- name: Generate user copy of ibus-rime component with layout us
+  ansible.builtin.shell: |
+    set -euo pipefail
+    dest="{{ target_home }}/.local/share/ibus/component/rime.xml"
+    new=$(sed 's#<layout>default</layout>#<layout>us</layout>#' /usr/share/ibus/component/rime.xml)
+    if [[ "${new}" != "$(cat "${dest}" 2>/dev/null || true)" ]]; then
+      printf '%s\n' "${new}" > "${dest}"
+      echo CHANGED
+    else
+      echo UNCHANGED
+    fi
+  args:
+    executable: /bin/bash
+  register: _rime_component
+  changed_when: "_rime_component.stdout | trim == 'CHANGED'"
+  tags: [rime]
+
+- name: Ensure systemd user drop-in directory exists
+  ansible.builtin.file:
+    path: "{{ target_home }}/.config/systemd/user/org.freedesktop.IBus.session.GNOME.service.d"
+    state: directory
+  tags: [rime]
+
+- name: Point IBus session daemon at the user component directory
+  ansible.builtin.template:
+    src: ibus-component-path.conf.j2
+    dest: "{{ target_home }}/.config/systemd/user/org.freedesktop.IBus.session.GNOME.service.d/component-path.conf"
+    mode: "0644"
+  register: _ibus_dropin
+  tags: [rime]
+
+- name: Restart IBus session service so the component path takes effect
+  ansible.builtin.shell: |
+    set -uo pipefail
+    ibus exit >/dev/null 2>&1 || true
+    systemctl --user daemon-reload
+    systemctl --user restart org.freedesktop.IBus.session.GNOME.service
+  args:
+    executable: /bin/bash
+  when: _rime_component.changed or _ibus_dropin.changed
+  changed_when: true
   tags: [rime]
 
 - name: Read current GNOME input sources
