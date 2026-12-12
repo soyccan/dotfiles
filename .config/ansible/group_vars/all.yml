@@ -49,15 +49,11 @@ ubuntu_packages_cli:
   # Build tools and language toolchains
   - bear
   - build-essential
-  - cargo
-  - golang-go
   - libsecret-1-dev
   - mypy
-  - npm
   - python3-aiohttp
   - python3-ipython
   - python3-venv
-  - rustc
   - shellcheck
   - shfmt
   - tree-sitter-cli
