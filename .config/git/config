@@ -17,6 +17,11 @@ safecrlf = warn
 
 editor = "sh -c 'if [ \"$__CFBundleIdentifier\" = com.todesktop.230313mzl4w4u92 ] || [ \"$TERM_PROGRAM\" = vscode ]; then exec /Users/zacc/.local/bin/cursor-fast --wait \"$@\"; else exec vim \"$@\"; fi' -"
 
+[credential "https://github.com"]
+helper = !/usr/bin/gh auth git-credential
+[credential "https://gist.github.com"]
+helper = !/usr/bin/gh auth git-credential
+
 [interactive]
 #diffFilter = delta --color-only
 
