@@ -127,3 +127,24 @@
           -A ufw-docker-logging-deny -j DROP
 
           COMMIT
+
+- name: Configure passwordless sudo for target user (opt-in)
+  when:
+    - configure_passwordless_sudo | bool
+    - ansible_facts['system'] == "Linux"
+  tags: [sudo]
+  block:
+    - name: Install sudoers drop-in for target user
+      become: true
+      ansible.builtin.copy:
+        dest: "/etc/sudoers.d/{{ target_user }}"
+        owner: root
+        group: root
+        mode: "0440"
+        validate: "visudo -cf %s"
+        content: |
+          # User rules for {{ target_user }}
+          {{ target_user }} ALL=(ALL) NOPASSWD:ALL
+
+          # avoid password for sudo -v
+          Defaults:{{ target_user }} !authenticate

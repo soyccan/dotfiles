@@ -5,11 +5,13 @@
     apt_codename: "{{ ansible_facts['distribution_release'] }}"
     apt_arch: >-
       {{
-        {
+        'armel' if ansible_facts['architecture'] is match('^armv5')
+        else {
           'x86_64': 'amd64',
           'aarch64': 'arm64',
           'arm64': 'arm64',
           'armv7l': 'armhf',
+          'armv6l': 'armhf',
           'i386': 'i386',
           'i686': 'i386'
         }.get(ansible_facts['architecture'], ansible_facts['architecture'])

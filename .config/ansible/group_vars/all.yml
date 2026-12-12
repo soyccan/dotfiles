@@ -8,8 +8,11 @@ configure_apt_mirrors: true
 configure_docker_group: true
 configure_fish_shell: true
 configure_ufw_docker: false
+configure_passwordless_sudo: false
 install_tmake_deps: true
 install_thirdparty_desktop_apps: false
+install_firacode_font: false
+install_helix: false
 
 # Ubuntu CLI packages (installed on both headless VMs and desktops)
 ubuntu_packages_cli:
@@ -132,6 +135,8 @@ macos_packages:
 
 # Fallback versions for GitHub-released CLI tools (used if GitHub API is unreachable)
 tool_fallback_versions:
+  firacode: "6.2"
+  helix: "25.07.1"
   jj: "0.42.0"
   just: "1.45.0"
   lazydocker: "0.24.2"

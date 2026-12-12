@@ -5,11 +5,15 @@
     _arch_uname: "{{ ansible_facts['architecture'] }}"
     _arch_deb: >-
       {{
-        {
+        'armel' if ansible_facts['architecture'] is match('^armv5')
+        else {
           'x86_64': 'amd64',
           'aarch64': 'arm64',
           'arm64': 'arm64',
-          'armv7l': 'armhf'
+          'armv7l': 'armhf',
+          'armv6l': 'armhf',
+          'i386': 'i386',
+          'i686': 'i386'
         }.get(ansible_facts['architecture'], ansible_facts['architecture'])
       }}
     _just_arch: "{{ 'aarch64' if ansible_facts['architecture'] in ['arm64', 'aarch64'] else ansible_facts['architecture'] }}"
@@ -128,3 +132,68 @@
   changed_when: "'Installed ' in (_uv_tool_install.stderr | default('')) or 'Installed ' in (_uv_tool_install.stdout | default(''))"
   failed_when: false
   when: (uv_tools | default([])) | length > 0
+
+- name: Install Helix editor (opt-in)
+  when: install_helix | bool
+  tags: [helix]
+  block:
+    - name: Check installed vs latest Helix version
+      ansible.builtin.shell: |
+        set -euo pipefail
+        export PATH="{{ local_bin_dir }}:${PATH}"
+        ver=$(curl -fsSL --max-time 10 "https://api.github.com/repos/helix-editor/helix/releases/latest" \
+          | perl -ne 'print $1 if /"tag_name":\s*"v?(.*?)"/' 2>/dev/null || true)
+        ver="${ver:-{{ tool_fallback_versions['helix'] }}}"
+        cur=$(hx --version 2>/dev/null || true)
+        if [[ "${cur}" == *"${ver}"* ]]; then
+          echo "UP_TO_DATE ${ver}"
+        else
+          echo "NEEDS_INSTALL ${ver}"
+        fi
+      args:
+        executable: /bin/bash
+      register: _helix_check
+      changed_when: false
+      check_mode: false
+      failed_when: false
+
+    - name: Download and symlink Helix into ~/.local/bin/hx
+      ansible.builtin.shell: |
+        set -euo pipefail
+        ver="{{ (_helix_check.stdout | default('') | trim).split(' ')[1] }}"
+        mkdir -p "{{ target_home }}/opt"
+        curl -fsSL "https://github.com/helix-editor/helix/releases/download/${ver}/helix-${ver}-{{ _arch_uname }}-{{ _os_lower }}.tar.xz" \
+          | tar -C "{{ target_home }}/opt" -xJf -
+        ln -sf "{{ target_home }}/opt/helix-${ver}-{{ _arch_uname }}-{{ _os_lower }}/hx" "{{ local_bin_dir }}/hx"
+      args:
+        executable: /bin/bash
+      when: "'NEEDS_INSTALL ' in (_helix_check.stdout | default(''))"
+      failed_when: false
+
+- name: Install FiraCode Nerd/upstream font (opt-in)
+  when: install_firacode_font | bool
+  tags: [fonts]
+  block:
+    - name: Check whether FiraCode font directory already exists
+      ansible.builtin.stat:
+        path: "{{ target_home }}/.local/share/fonts/FiraCode"
+      register: _firacode_dir
+
+    - name: Download and install FiraCode font
+      ansible.builtin.shell: |
+        set -euo pipefail
+        ver=$(curl -fsSL --max-time 10 "https://api.github.com/repos/tonsky/FiraCode/releases/latest" \
+          | perl -ne 'print $1 if /"tag_name":\s*"v?(.*?)"/' 2>/dev/null || true)
+        ver="${ver:-{{ tool_fallback_versions['firacode'] }}}"
+        tmpdir=$(mktemp -d)
+        trap 'rm -rf "${tmpdir}"' EXIT
+        curl -fsSL "https://github.com/tonsky/FiraCode/releases/download/${ver}/Fira_Code_v${ver}.zip" -o "${tmpdir}/FiraCode.zip"
+        mkdir -p "{{ target_home }}/.local/share/fonts/FiraCode"
+        unzip -qo "${tmpdir}/FiraCode.zip" -d "{{ target_home }}/.local/share/fonts/FiraCode"
+        if command -v fc-cache >/dev/null 2>&1; then
+          fc-cache -f
+        fi
+      args:
+        executable: /bin/bash
+      when: not _firacode_dir.stat.exists
+      failed_when: false

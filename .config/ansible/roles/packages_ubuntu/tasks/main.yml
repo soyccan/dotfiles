@@ -29,11 +29,29 @@
   when: (_desired_ubuntu_packages | unique | difference(_available_ubuntu_packages.stdout_lines)) | length > 0
 
 - name: Install available Ubuntu packages
-  become: true
-  ansible.builtin.apt:
-    name: "{{ _available_ubuntu_packages.stdout_lines }}"
-    state: present
   when: (_available_ubuntu_packages.stdout_lines | length) > 0
+  block:
+    - name: Install available Ubuntu packages in a single batch
+      become: true
+      ansible.builtin.apt:
+        name: "{{ _available_ubuntu_packages.stdout_lines }}"
+        state: present
+  rescue:
+    - name: Batch install failed; retry packages individually so remaining packages still install
+      become: true
+      ansible.builtin.apt:
+        name: "{{ item }}"
+        state: present
+      loop: "{{ _available_ubuntu_packages.stdout_lines }}"
+      register: _apt_fallback
+      ignore_errors: true
+
+    - name: Report Ubuntu packages that failed to install
+      ansible.builtin.debug:
+        msg: "WARNING: failed to install apt package '{{ item.item }}': {{ item.msg | default('unknown error') }}"
+      loop: "{{ _apt_fallback.results | selectattr('failed', 'defined') | selectattr('failed', 'equalto', true) | list }}"
+      loop_control:
+        label: "{{ item.item }}"
 
 - name: Check whether bat or batcat is installed
   ansible.builtin.shell: |
