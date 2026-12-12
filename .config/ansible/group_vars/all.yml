@@ -13,6 +13,7 @@ install_tmake_deps: true
 install_thirdparty_desktop_apps: false
 install_firacode_font: false
 install_helix: false
+configure_rime: true
 
 # Ubuntu CLI packages (installed on both headless VMs and desktops)
 ubuntu_packages_cli:

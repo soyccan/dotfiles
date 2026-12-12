@@ -58,3 +58,10 @@
 
     - role: system_config
       tags: [system]
+
+    - role: input_rime
+      when:
+        - configure_rime | bool
+        - effective_profile == "desktop"
+        - ansible_facts['os_family'] == "Debian"
+      tags: [input, rime]

@@ -1,0 +1,49 @@
+---
+# Packages (ibus-rime, rime-data-cangjie5, rime-data-quick5) are installed by
+# the packages_ubuntu role via group_vars/all.yml (ubuntu_packages_desktop).
+# ~/.config/ibus/rime/default.custom.yaml is tracked by yadm, not generated here.
+
+- name: Ensure Rime user config directory exists
+  ansible.builtin.file:
+    path: "{{ target_home }}/.config/ibus/rime"
+    state: directory
+  tags: [rime]
+
+- name: Deploy Rime schemas when default.custom.yaml changed
+  ansible.builtin.shell: |
+    set -euo pipefail
+    dir="{{ target_home }}/.config/ibus/rime"
+    sum=$(sha256sum "${dir}/default.custom.yaml" | cut -d' ' -f1)
+    stamp="${dir}/build/.default_custom.sha256"
+    if [[ -f "${stamp}" && "$(cat "${stamp}")" == "${sum}" ]]; then
+      echo UNCHANGED
+      exit 0
+    fi
+    rime_deployer --build "${dir}" /usr/share/rime-data "${dir}/build"
+    mkdir -p "${dir}/build"
+    echo "${sum}" > "${stamp}"
+    echo DEPLOYED
+  args:
+    executable: /bin/bash
+  register: _rime_deploy
+  changed_when: "'DEPLOYED' in _rime_deploy.stdout"
+  tags: [rime]
+
+- name: Read current GNOME input sources
+  ansible.builtin.command: gsettings get org.gnome.desktop.input-sources sources
+  register: _input_sources
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  tags: [rime]
+
+- name: Add Rime to GNOME input sources
+  ansible.builtin.shell: |
+    set -euo pipefail
+    cur=$(gsettings get org.gnome.desktop.input-sources sources)
+    new=$(printf '%s' "${cur}" | python3 -c 'import ast,sys; l=ast.literal_eval(sys.stdin.read().strip()); l.append(("ibus", "rime")); print(str(l))')
+    gsettings set org.gnome.desktop.input-sources sources "${new}"
+  args:
+    executable: /bin/bash
+  when: "\"('ibus', 'rime')\" not in (_input_sources.stdout | default(''))"
+  tags: [rime]

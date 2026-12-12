@@ -1,0 +1,7 @@
+patch:
+  # 方案清單：切換方案時（預設 F4 或 Ctrl+` 選單）會出現這些選項
+  # 第一個方案為預設方案
+  schema_list:
+    - schema: cangjie5
+    - schema: quick5
+    - schema: luna_pinyin
