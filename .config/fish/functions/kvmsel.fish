@@ -1,4 +1,4 @@
-function kvmsel --description="List or select the monitor input source over DDC/CI (needs ddcutil)"
+function kvmsel --description="List or select the monitor input source over DDC/CI (Linux: ddcutil; macOS: m1ddc)"
     argparse --max-args=1 'd/display=' 'h/help' -- $argv || return 1
 
     # VCP = "Virtual Control Panel". The VESA MCCS standard (Monitor Control Command
@@ -23,6 +23,8 @@ function kvmsel --description="List or select the monitor input source over DDC/
     if set --query _flag_help
         echo "Usage: kvmsel [-d|--display N] [input]"
         echo "  input: an alias or a hex VCP value (0x13 or 13)"
+        echo "  Linux requires ddcutil; Apple Silicon macOS requires m1ddc (brew install m1ddc)"
+        echo "  macOS display numbers: m1ddc display list; aliases do not indicate supported inputs"
         for entry in $alias_table
             set --local parts (string split --max=1 ':' -- $entry)
             echo "    0x$parts[1]  "(string replace --all ',' ', ' -- $parts[2])
@@ -64,46 +66,97 @@ function kvmsel --description="List or select the monitor input source over DDC/
         end
     end
 
-    if not type --quiet ddcutil
-        echo "kvmsel: ddcutil is not installed" >&2
-        return 1
+    # Each backend supplies its command, read/write arguments, and value format.
+    # The remaining flow handles probing, listing, validation, and switching.
+    set --local platform (uname -s)
+    set --local ddc
+    set --local read_args
+    set --local write_args
+    set --local write_value "0x$value"
+    set --local capability_query 0
+    switch $platform
+        case Linux
+            set ddc ddcutil --display $display
+            set read_args getvcp 60
+            set write_args setvcp 60
+            set capability_query 1
+        case Darwin
+            set ddc m1ddc display $display
+            set read_args get input
+            set write_args set input
+            if [ "$value" != "" ]
+                # m1ddc expects decimal; the public CLI accepts hexadecimal.
+                set write_value (printf '%d' "0x$value")
+            end
+        case '*'
+            echo "kvmsel: only Linux and Apple Silicon macOS are supported" >&2
+            return 1
     end
 
-    # Probe the target display directly; fall back to sudo only if that fails.
-    set --local ddc ddcutil --display $display
-    set --local current ($ddc getvcp 60 2>&1)
-    set --local rc $status
-    if [ $rc -ne 0 ] && [ (id --user) -ne 0 ]
-        set ddc sudo $ddc
-        set current ($ddc getvcp 60 2>&1)
-        set rc $status
-    end
-    if [ $rc -ne 0 ]
-        if [ (count $current) -gt 0 ]
-            printf '%s\n' $current >&2
+    if not type --quiet $ddc[1]
+        echo "kvmsel: $ddc[1] is not installed" >&2
+        if [ "$platform" = Darwin ]
+            echo "Install with: brew install m1ddc (Apple Silicon only)" >&2
         end
-        echo "kvmsel: cannot read the input source of display $display" >&2
         return 1
     end
 
-    set --local caps ($ddc capabilities)
-    if [ $status -ne 0 ]
-        echo "kvmsel: cannot read the capabilities of display $display" >&2
-        return 1
+    set --local current
+    # Linux probes permissions before querying capabilities. macOS writes directly
+    # so a monitor that cannot report its current input can still be switched.
+    if [ $capability_query -eq 1 ] || [ "$value" = "" ]
+        set current ($ddc $read_args 2>&1)
+        set --local rc $status
+        if [ "$platform" = Linux ] && [ $rc -ne 0 ] && [ (id --user) -ne 0 ]
+            set ddc sudo $ddc
+            set current ($ddc $read_args 2>&1)
+            set rc $status
+        end
+        if [ $rc -ne 0 ]
+            if [ (count $current) -gt 0 ]
+                printf '%s\n' $current >&2
+            end
+            echo "kvmsel: cannot read the input source of display $display" >&2
+            if [ "$platform" = Darwin ]
+                echo "Check the display number with: m1ddc display list" >&2
+            end
+            return 1
+        end
     end
-    # Each line: "<hex> <name>", e.g. "0f DisplayPort-1".
-    set --local supported (printf '%s\n' $caps | awk '
-        /^[ \t]*Feature: 60 /   { f = 1; next }
-        /^[ \t]*Feature:/       { f = 0 }
-        f && /^[ \t]+[0-9A-Fa-f][0-9A-Fa-f]: / {
-            v = $1; sub(/:$/, "", v)
-            name = $0; sub(/^[ \t]+[0-9A-Fa-f][0-9A-Fa-f]: /, "", name)
-            print tolower(v), name
-        }')
+
+    set --local supported
+    if [ $capability_query -eq 1 ]
+        set --local caps ($ddc capabilities)
+        if [ $status -ne 0 ]
+            echo "kvmsel: cannot read the capabilities of display $display" >&2
+            return 1
+        end
+        # Each line: "<hex> <name>", e.g. "0f DisplayPort-1".
+        set supported (printf '%s\n' $caps | awk '
+            /^[ \t]*Feature: 60 /   { f = 1; next }
+            /^[ \t]*Feature:/       { f = 0 }
+            f && /^[ \t]+[0-9A-Fa-f][0-9A-Fa-f]: / {
+                v = $1; sub(/:$/, "", v)
+                name = $0; sub(/^[ \t]+[0-9A-Fa-f][0-9A-Fa-f]: /, "", name)
+                print tolower(v), name
+            }')
+    else
+        # m1ddc has no capability query; never label these as advertised inputs.
+        for entry in $alias_table
+            set --local parts (string split --max=1 ':' -- $entry)
+            set --append supported "$parts[1] (unverified)"
+        end
+    end
 
     if [ "$value" = "" ]
-        printf '%s\n' $current
-        echo "Advertised inputs:"
+        if [ "$platform" = Darwin ]
+            echo "Display $display current input (decimal): $current"
+            echo "Known aliases (m1ddc cannot query supported inputs):"
+            echo "  usbc / 0x13 is an unverified BenQ alias; use documented hex values for other displays"
+        else
+            printf '%s\n' $current
+            echo "Advertised inputs:"
+        end
         if [ (count $supported) -eq 0 ]
             echo "  (none found)"
         end
@@ -126,14 +179,18 @@ function kvmsel --description="List or select the monitor input source over DDC/
         return 0
     end
 
-    if not printf '%s\n' $supported | string match --quiet --regex "^$value "
+    if [ $capability_query -eq 1 ]; and not printf '%s\n' $supported | string match --quiet --regex "^$value "
         echo "kvmsel: 0x$value is not advertised by display $display (run kvmsel to list)" >&2
         return 1
     end
 
     echo "Switching display $display input to 0x$value ..."
-    $ddc setvcp 60 "0x$value" || return
+    $ddc $write_args $write_value || return
+    # Switching may disconnect DDC; a failed readback does not undo the write.
     sleep 2
-    $ddc getvcp 60 2>/dev/null
+    $ddc $read_args 2>/dev/null
+    if [ $status -ne 0 ]
+        echo "kvmsel: switch command sent, but readback failed; check the input on the monitor" >&2
+    end
     return 0
 end
