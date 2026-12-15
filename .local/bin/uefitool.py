@@ -30,9 +30,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import NamedTuple, TypedDict
+from typing import Literal, NamedTuple, NotRequired, TypedDict
 
 EFIVARS_DIR = Path("/sys/firmware/efi/efivars")
 ATTRIBUTE_HEADER_SIZE = 4  # each efivars file starts with a 4-byte attribute field
@@ -48,7 +49,42 @@ VARREF_RE = re.compile(
     r"VarStoreId: 0x([0-9A-Fa-f]+), VarOffset: 0x([0-9A-Fa-f]+), "
     r"Flags: \S+(?:, Size: (\d+))?"
 )
+QUESTION_ID_RE = re.compile(r"QuestionId: 0x([0-9A-Fa-f]+)")
 OPTION_RE = re.compile(r'OneOfOption Option: "((?:[^"\\]|\\.)*)" Value: (0x[0-9A-Fa-f]+|\d+)')
+FORM_RE = re.compile(r'Form FormId: 0x([0-9A-Fa-f]+), Title: "((?:[^"\\]|\\.)*)"')
+REF_FORM_RE = re.compile(r'Ref Prompt: "((?:[^"\\]|\\.)*)".*?FormId: 0x([0-9A-Fa-f]+)')
+EQ_ID_VAL_RE = re.compile(r"EqIdVal QuestionId: 0x([0-9A-Fa-f]+), Value: (0x[0-9A-Fa-f]+|\d+)")
+EQ_ID_VAL_LIST_RE = re.compile(r"EqIdValList QuestionId: 0x([0-9A-Fa-f]+), Values: \[([^\]]*)\]")
+QUESTION_REF1_RE = re.compile(r"QuestionRef1 QuestionId: 0x([0-9A-Fa-f]+)")
+UINT_VAL_RE = re.compile(r"Uint(?:8|16|32|64) Value: (0x[0-9A-Fa-f]+|\d+)")
+
+CONDITION_OPS = frozenset({"SuppressIf", "GrayOutIf", "DisableIf"})
+EXPRESSION_OPS = frozenset(
+    {
+        "EqIdVal",
+        "EqIdValList",
+        "QuestionRef1",
+        "Uint8",
+        "Uint16",
+        "Uint32",
+        "Uint64",
+        "True",
+        "False",
+        "Not",
+        "And",
+        "Or",
+        "Equal",
+        "NotEqual",
+        "LessThan",
+        "LessEqual",
+        "GreaterThan",
+        "GreaterEqual",
+        "BitwiseAnd",
+        "BitwiseOr",
+        "BitwiseNot",
+        "Conditional",
+    }
+)
 
 INSTALL_HINTS = {
     "ifrextractor": (
@@ -61,12 +97,23 @@ INSTALL_HINTS = {
     "uefiextract": "\nInstall with: sudo apt install uefitool-cli",
 }
 
+Visibility = Literal["visible", "unknown"]
+GrayOutState = Literal["no", "yes", "unknown"]
+
 
 class VarId(NamedTuple):
     """Identity of a UEFI variable: its name and vendor GUID (lowercase)."""
 
     name: str
     guid: str
+
+
+class QuestionRef(NamedTuple):
+    """Backing storage of an IFR QuestionId."""
+
+    var: VarId
+    offset: int
+    nbytes: int
 
 
 class Option(NamedTuple):
@@ -87,6 +134,9 @@ class Setting(TypedDict):
     value: int | None
     value_text: str
     options: list[Option]
+    form_path: NotRequired[list[str]]
+    visibility: NotRequired[Visibility]
+    grayout: NotRequired[GrayOutState]
 
 
 class SettingKey(NamedTuple):
@@ -110,6 +160,23 @@ class EfiVars:
         if payload is None:
             payload = self.by_name.get(var.name)
         return payload
+
+
+@dataclass
+class IfrNode:
+    """One indented opcode line in IFRExtractor-RS text output and its nested children."""
+
+    op: str
+    text: str
+    children: list[IfrNode] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class FilterOptions:
+    """Options controlling reachability and condition filtering in the default (visible-only) mode."""
+
+    exclude_unknown: bool = False
+    exclude_grayout: bool = False
 
 
 def find_tool(name: str, explicit: str | None = None) -> str:
@@ -306,6 +373,344 @@ def parse_and_decode(ifr_texts: list[str], efivars: EfiVars, include_missing: bo
     return sorted(rows.values(), key=lambda s: (s["variable"], int(s["offset"], 16)))
 
 
+def parse_ifr_tree(txt: str) -> list[IfrNode]:
+    """Parse tab-indented IFRExtractor-RS output into a forest of IfrNodes."""
+    joined_lines: list[tuple[int, str]] = []
+    for raw_line in txt.splitlines():
+        if raw_line.startswith(("\t", "FormSet ", "End")):
+            depth = len(raw_line) - len(raw_line.lstrip("\t"))
+            text = raw_line[depth:].strip()
+            if text:
+                joined_lines.append((depth, text))
+        elif joined_lines:
+            prev_depth, prev_text = joined_lines[-1]
+            joined_lines[-1] = (prev_depth, f"{prev_text} {raw_line.strip()}")
+
+    roots: list[IfrNode] = []
+    stack: list[tuple[int, IfrNode]] = []
+    for depth, text in joined_lines:
+        op = text.split(maxsplit=1)[0]
+        if op == "End":
+            while stack and stack[-1][0] >= depth:
+                stack.pop()
+            continue
+        node = IfrNode(op=op, text=text)
+        while stack and stack[-1][0] >= depth:
+            stack.pop()
+        if stack:
+            stack[-1][1].children.append(node)
+        else:
+            roots.append(node)
+        stack.append((depth, node))
+    return roots
+
+
+def index_questions(nodes: list[IfrNode], varstores: dict[int, VarId]) -> dict[int, QuestionRef]:
+    """Map every IFR QuestionId to its backing UEFI variable, offset, and byte width."""
+    qmap: dict[int, QuestionRef] = {}
+    stack = list(nodes)
+    while stack:
+        node = stack.pop()
+        stack.extend(node.children)
+        if node.op not in {"OneOf", "CheckBox", "Numeric", "String", "Password", "OrderedList"}:
+            continue
+        qm = QUESTION_ID_RE.search(node.text)
+        vm = VARREF_RE.search(node.text)
+        if not qm or not vm:
+            continue
+        vsid = int(vm.group(1), 16)
+        if vsid not in varstores:
+            continue
+        bits = int(vm.group(3)) if vm.group(3) else 8
+        qmap.setdefault(
+            int(qm.group(1), 16),
+            QuestionRef(varstores[vsid], int(vm.group(2), 16), max(1, bits // 8)),
+        )
+    return qmap
+
+
+def flatten_expr(node: IfrNode) -> list[IfrNode]:
+    """Flatten a compound RPN expression node into its sequence of expression opcodes."""
+    out = [node]
+    for child in node.children:
+        out.extend(flatten_expr(child))
+    return out
+
+
+def eval_binary_op(op: str, a: int | None, b: int | None) -> int | None:
+    """Evaluate a binary IFR expression operator using 3-valued logic."""
+    if op == "And":
+        if a == 0 or b == 0:
+            return 0
+        return None if (a is None or b is None) else 1
+    if op == "Or":
+        if a or b:
+            return 1
+        return None if (a is None or b is None) else 0
+    if a is None or b is None:
+        return None
+    ops = {
+        "Equal": int(a == b),
+        "NotEqual": int(a != b),
+        "LessThan": int(a < b),
+        "LessEqual": int(a <= b),
+        "GreaterThan": int(a > b),
+        "GreaterEqual": int(a >= b),
+        "BitwiseAnd": a & b,
+        "BitwiseOr": a | b,
+    }
+    return ops.get(op)
+
+
+@dataclass(frozen=True)
+class EvalContext:
+    """Shared lookup tables and filter options for evaluating IFR visibility."""
+
+    varstores: dict[int, VarId]
+    qmap: dict[int, QuestionRef]
+    efivars: EfiVars
+    include_missing: bool
+    opts: FilterOptions
+
+
+BINARY_OPS = frozenset(
+    {
+        "And",
+        "Or",
+        "Equal",
+        "NotEqual",
+        "LessThan",
+        "LessEqual",
+        "GreaterThan",
+        "GreaterEqual",
+        "BitwiseAnd",
+        "BitwiseOr",
+    }
+)
+
+
+def eval_expr_step(node: IfrNode, stack: list[int | None], ctx: EvalContext) -> None:
+    """Apply one RPN expression opcode node to the evaluation stack."""
+    op = node.op
+    if op in {"True", "False"}:
+        stack.append(1 if op == "True" else 0)
+    elif op in {"Uint8", "Uint16", "Uint32", "Uint64"}:
+        um = UINT_VAL_RE.match(node.text)
+        stack.append(int(um.group(1), 0) if um else None)
+    elif op in {"QuestionRef1", "EqIdVal", "EqIdValList"}:
+        stack.append(eval_question_expr(node, ctx))
+    elif op in {"Not", "BitwiseNot"}:
+        a = stack.pop() if stack else None
+        stack.append(None if a is None else (int(not a) if op == "Not" else ~a))
+    elif op == "Conditional":
+        c = stack.pop() if stack else None
+        b = stack.pop() if stack else None
+        a = stack.pop() if stack else None
+        stack.append(None if a is None else (b if a else c))
+    elif op in BINARY_OPS:
+        b = stack.pop() if stack else None
+        a = stack.pop() if stack else None
+        stack.append(eval_binary_op(op, a, b))
+    else:
+        stack.append(None)
+
+
+def eval_question_expr(node: IfrNode, ctx: EvalContext) -> int | None:
+    """Evaluate QuestionRef1, EqIdVal, or EqIdValList against current efivars."""
+
+    def qval(qid: int) -> int | None:
+        qref = ctx.qmap.get(qid)
+        if qref is None:
+            return None
+        return read_value(ctx.efivars.payload(qref.var), qref.offset, qref.nbytes)
+
+    if node.op == "QuestionRef1":
+        qm = QUESTION_REF1_RE.match(node.text)
+        return qval(int(qm.group(1), 16)) if qm else None
+    if node.op == "EqIdVal":
+        em = EQ_ID_VAL_RE.match(node.text)
+        if not em:
+            return None
+        v = qval(int(em.group(1), 16))
+        return None if v is None else int(v == int(em.group(2), 0))
+    lm = EQ_ID_VAL_LIST_RE.match(node.text)
+    if not lm:
+        return None
+    v = qval(int(lm.group(1), 16))
+    vals = {int(x.strip(), 0) for x in lm.group(2).split(",") if x.strip()}
+    return None if v is None else int(v in vals)
+
+
+def eval_expr_node(expr_root: IfrNode, ctx: EvalContext) -> bool | None:
+    """Evaluate an IFR RPN condition expression. Returns True, False, or None (unknown)."""
+    stack: list[int | None] = []
+    for node in flatten_expr(expr_root):
+        eval_expr_step(node, stack, ctx)
+    if not stack or stack[-1] is None:
+        return None
+    return bool(stack[-1])
+
+
+def combine_grayout(current: GrayOutState, cond: bool | None) -> GrayOutState:
+    """Combine enclosing GrayOutIf state with a nested GrayOutIf condition."""
+    if current == "yes" or cond is True:
+        return "yes"
+    if current == "unknown" or cond is None:
+        return "unknown"
+    return "no"
+
+
+def decode_question_node(
+    node: IfrNode,
+    varstores: dict[int, VarId],
+    efivars: EfiVars,
+    include_missing: bool,
+) -> Setting | None:
+    """Decode a OneOf/CheckBox/Numeric IfrNode into a Setting."""
+    vm = VARREF_RE.search(node.text)
+    pm = PROMPT_RE.match(node.text)
+    if not vm or not pm:
+        return None
+    vsid = int(vm.group(1), 16)
+    if vsid not in varstores:
+        return None
+    var = varstores[vsid]
+    voff = int(vm.group(2), 16)
+    bits = int(vm.group(3)) if vm.group(3) else 8
+    kind = pm.group(1)
+
+    opts: list[Option] = []
+    for child in node.children:
+        if child.op == "OneOfOption":
+            mo = OPTION_RE.match(child.text)
+            if mo:
+                opts.append(Option(mo.group(1), int(mo.group(2), 0)))
+
+    raw_val = read_value(efivars.payload(var), voff, max(1, bits // 8))
+    if raw_val is None and not include_missing:
+        return None
+
+    return Setting(
+        variable=var.name,
+        offset=f"0x{voff:04x}",
+        bits=bits,
+        type=kind,
+        prompt=pm.group(2),
+        value=raw_val,
+        value_text=describe_value(kind, raw_val, opts),
+        options=opts,
+    )
+
+
+def walk_form_items(
+    nodes: list[IfrNode],
+    ctx: EvalContext,
+    visibility: Visibility,
+    grayout: GrayOutState,
+) -> list[tuple[IfrNode, Visibility, GrayOutState]]:
+    """Collect visible Ref and question nodes inside a form, evaluating SuppressIf/GrayOutIf."""
+    items: list[tuple[IfrNode, Visibility, GrayOutState]] = []
+    for node in nodes:
+        if node.op in CONDITION_OPS:
+            if not node.children or node.children[0].op not in EXPRESSION_OPS:
+                continue
+            cond = eval_expr_node(node.children[0], ctx)
+            body = node.children[1:]
+            if node.op in {"SuppressIf", "DisableIf"}:
+                if cond is True:
+                    continue
+                next_vis: Visibility = "unknown" if (visibility == "unknown" or cond is None) else "visible"
+                if next_vis == "unknown" and ctx.opts.exclude_unknown:
+                    continue
+                items.extend(walk_form_items(body, ctx, next_vis, grayout))
+            else:
+                next_gray = combine_grayout(grayout, cond)
+                items.extend(walk_form_items(body, ctx, visibility, next_gray))
+        elif node.op in {"Ref", "OneOf", "CheckBox", "Numeric"}:
+            items.append((node, visibility, grayout))
+    return items
+
+
+def index_forms(formset: IfrNode) -> tuple[dict[int, tuple[str, IfrNode]], int | None]:
+    """Return (form_id -> (title, node), root_form_id) for one FormSet."""
+    forms: dict[int, tuple[str, IfrNode]] = {}
+    root_form_id: int | None = None
+    for child in formset.children:
+        if child.op != "Form":
+            continue
+        fm = FORM_RE.match(child.text)
+        if not fm:
+            continue
+        fid = int(fm.group(1), 16)
+        forms[fid] = (fm.group(2), child)
+        if root_form_id is None:
+            root_form_id = fid
+    return forms, root_form_id
+
+
+def collect_formset_visible(formset: IfrNode, ctx: EvalContext, rows: dict[SettingKey, Setting]) -> None:
+    """BFS from a FormSet's root form along visible Ref edges and record decoded settings."""
+    forms, root_form_id = index_forms(formset)
+    if root_form_id is None:
+        return
+
+    visited: set[int] = {root_form_id}
+    queue: deque[tuple[int, list[str], Visibility, GrayOutState]] = deque(
+        [(root_form_id, [forms[root_form_id][0]], "visible", "no")]
+    )
+
+    while queue:
+        fid, path, form_vis, form_gray = queue.popleft()
+        _, form_node = forms[fid]
+        for item, vis, gray in walk_form_items(form_node.children, ctx, form_vis, form_gray):
+            if item.op == "Ref":
+                rm = REF_FORM_RE.match(item.text)
+                if not rm:
+                    continue
+                target_fid = int(rm.group(2), 16)
+                if target_fid in forms and target_fid not in visited:
+                    visited.add(target_fid)
+                    target_title = forms[target_fid][0] or rm.group(1)
+                    queue.append((target_fid, [*path, target_title], vis, gray))
+                continue
+            if ctx.opts.exclude_grayout and gray == "yes":
+                continue
+            setting = decode_question_node(item, ctx.varstores, ctx.efivars, ctx.include_missing)
+            if setting is None:
+                continue
+            setting["form_path"] = path
+            setting["visibility"] = vis
+            setting["grayout"] = gray
+            key = SettingKey(setting["variable"], int(setting["offset"], 16), setting["prompt"])
+            rows.setdefault(key, setting)
+
+
+def parse_and_decode_visible(
+    ifr_texts: list[str],
+    efivars: EfiVars,
+    include_missing: bool,
+    opts: FilterOptions,
+) -> list[Setting]:
+    """Decode only settings reachable from root forms and not suppressed by SuppressIf."""
+    rows: dict[SettingKey, Setting] = {}
+
+    for txt in ifr_texts:
+        varstores = collect_varstores(txt)
+        roots = parse_ifr_tree(txt)
+        ctx = EvalContext(
+            varstores=varstores,
+            qmap=index_questions(roots, varstores),
+            efivars=efivars,
+            include_missing=include_missing,
+            opts=opts,
+        )
+        for formset in roots:
+            if formset.op == "FormSet":
+                collect_formset_visible(formset, ctx, rows)
+
+    return sorted(rows.values(), key=lambda s: (s["variable"], int(s["offset"], 16)))
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Extract and decode current system UEFI settings as JSON using a firmware binary.",
@@ -328,13 +733,29 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Include settings whose efivar is absent/unreadable",
     )
+    parser.add_argument(
+        "--all",
+        action="store_true",
+        help="Output every setting in the IFR, including ones hidden from the BIOS UI (default: visible only)",
+    )
+    parser.add_argument(
+        "--exclude-unknown",
+        action="store_true",
+        help="Treat SuppressIf conditions that reference unreadable/volatile vars as hidden (default mode only)",
+    )
+    parser.add_argument(
+        "--exclude-grayout",
+        action="store_true",
+        help="Also exclude settings grayed out by GrayOutIf (default mode only)",
+    )
     parser.add_argument("--uefiextract", help="Path to uefiextract binary")
     parser.add_argument("--ifrextractor", help="Path to ifrextractor binary")
     return parser
 
 
 def main() -> None:
-    args = build_parser().parse_args()
+    parser = build_parser()
+    args = parser.parse_args()
 
     if not args.firmware.is_file():
         sys.exit(f"Error: firmware file not found: {args.firmware}")
@@ -344,7 +765,16 @@ def main() -> None:
 
     efivars = load_efivars(args.efivars)
     ifr_texts = extract_ifr_texts(args.firmware, uefiextract, ifrextractor, args.lang)
-    rows = parse_and_decode(ifr_texts, efivars, include_missing=args.include_missing)
+    if args.all:
+        if args.exclude_unknown or args.exclude_grayout:
+            parser.error("--exclude-unknown and --exclude-grayout cannot be combined with --all")
+        rows = parse_and_decode(ifr_texts, efivars, include_missing=args.include_missing)
+    else:
+        filter_opts = FilterOptions(
+            exclude_unknown=args.exclude_unknown,
+            exclude_grayout=args.exclude_grayout,
+        )
+        rows = parse_and_decode_visible(ifr_texts, efivars, args.include_missing, filter_opts)
 
     out_text = json.dumps(rows, ensure_ascii=False, indent=2) + "\n"
     if args.output:
