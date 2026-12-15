@@ -196,7 +196,8 @@ tool_fallback_versions:
   zoxide: "0.9.8"
 
 # Python CLI tools installed via `uv tool install`
-uv_tools: []
-#  - pre-commit
-#  - ruff
-#  - shell-gpt
+uv_tools:
+  - mypy
+  - ruff
+  # - pre-commit
+  # - shell-gpt
