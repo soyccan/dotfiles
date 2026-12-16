@@ -59,6 +59,8 @@ QUESTION_REF1_RE = re.compile(r"QuestionRef1 QuestionId: 0x([0-9A-Fa-f]+)")
 UINT_VAL_RE = re.compile(r"Uint(?:8|16|32|64) Value: (0x[0-9A-Fa-f]+|\d+)")
 
 CONDITION_OPS = frozenset({"SuppressIf", "GrayOutIf", "DisableIf"})
+ITEM_OPS = frozenset({"Ref", "OneOf", "CheckBox", "Numeric"})
+ORPHAN_TAB = "(not linked from menu)"
 EXPRESSION_OPS = frozenset(
     {
         "EqIdVal",
@@ -560,6 +562,17 @@ def combine_grayout(current: GrayOutState, cond: bool | None) -> GrayOutState:
     return "no"
 
 
+def collect_option_nodes(nodes: list[IfrNode]) -> list[IfrNode]:
+    """Return OneOfOption nodes in text order, including ones nested inside SuppressIf/GrayOutIf blocks."""
+    found: list[IfrNode] = []
+    for node in nodes:
+        if node.op == "OneOfOption":
+            found.append(node)
+        elif node.op in CONDITION_OPS:
+            found.extend(collect_option_nodes(node.children))
+    return found
+
+
 def decode_question_node(
     node: IfrNode,
     varstores: dict[int, VarId],
@@ -580,11 +593,10 @@ def decode_question_node(
     kind = pm.group(1)
 
     opts: list[Option] = []
-    for child in node.children:
-        if child.op == "OneOfOption":
-            mo = OPTION_RE.match(child.text)
-            if mo:
-                opts.append(Option(mo.group(1), int(mo.group(2), 0)))
+    for child in collect_option_nodes(node.children):
+        mo = OPTION_RE.match(child.text)
+        if mo:
+            opts.append(Option(mo.group(1), int(mo.group(2), 0)))
 
     raw_val = read_value(efivars.payload(var), voff, max(1, bits // 8))
     if raw_val is None and not include_missing:
@@ -685,6 +697,142 @@ def collect_formset_visible(formset: IfrNode, ctx: EvalContext, rows: dict[Setti
             rows.setdefault(key, setting)
 
 
+def walk_all_items(nodes: list[IfrNode]) -> list[IfrNode]:
+    """Collect every Ref and question node under nodes, ignoring SuppressIf/GrayOutIf conditions."""
+    items: list[IfrNode] = []
+    for node in nodes:
+        if node.op in CONDITION_OPS:
+            has_expr = bool(node.children) and node.children[0].op in EXPRESSION_OPS
+            items.extend(walk_all_items(node.children[1:] if has_expr else node.children))
+        elif node.op in ITEM_OPS:
+            items.append(node)
+    return items
+
+
+def add_setting(item: IfrNode, path: list[str], ctx: EvalContext, rows: dict[SettingKey, Setting]) -> None:
+    """Decode one question node and record it under path, keeping the first occurrence."""
+    setting = decode_question_node(item, ctx.varstores, ctx.efivars, ctx.include_missing)
+    if setting is None:
+        return
+    setting["form_path"] = path
+    key = SettingKey(setting["variable"], int(setting["offset"], 16), setting["prompt"])
+    rows.setdefault(key, setting)
+
+
+def walk_menu_paths(
+    forms: dict[int, tuple[str, IfrNode]],
+    root_form_id: int,
+    ctx: EvalContext,
+    rows: dict[SettingKey, Setting],
+) -> tuple[list[str], set[int]]:
+    """BFS from the root form along Ref edges, decoding settings with their menu path.
+
+    Returns the top-level tab titles (children of the root form) and the set of forms reached.
+    """
+    tabs: list[str] = []
+    visited: set[int] = {root_form_id}
+    queue: deque[tuple[int, list[str]]] = deque([(root_form_id, [forms[root_form_id][0]])])
+    while queue:
+        fid, path = queue.popleft()
+        for item in walk_all_items(forms[fid][1].children):
+            if item.op != "Ref":
+                add_setting(item, path, ctx, rows)
+                continue
+            rm = REF_FORM_RE.match(item.text)
+            if not rm:
+                continue
+            target_fid = int(rm.group(2), 16)
+            if target_fid not in forms or target_fid in visited:
+                continue
+            visited.add(target_fid)
+            target_title = forms[target_fid][0] or rm.group(1)
+            if fid == root_form_id:
+                tabs.append(target_title)
+            queue.append((target_fid, [*path, target_title]))
+    return tabs, visited
+
+
+def index_all_forms(nodes: list[IfrNode], out: dict[int, tuple[str, IfrNode]]) -> dict[int, tuple[str, IfrNode]]:
+    """Index every Form under nodes, including Forms nested inside SuppressIf/GrayOutIf blocks."""
+    for node in nodes:
+        if node.op == "Form":
+            fm = FORM_RE.match(node.text)
+            if fm:
+                out[int(fm.group(1), 16)] = (fm.group(2), node)
+        elif node.op in CONDITION_OPS:
+            index_all_forms(node.children, out)
+    return out
+
+
+def collect_formset_all(formset: IfrNode, ctx: EvalContext, rows: dict[SettingKey, Setting]) -> list[str]:
+    """Decode every setting in a FormSet, labelled with the menu path that reaches it.
+
+    Returns the top-level tab titles linked from the root form, in menu order.
+    """
+    _, root_form_id = index_forms(formset)
+    if root_form_id is None:
+        return []
+    forms = index_all_forms(formset.children, {})
+
+    tabs, visited = walk_menu_paths(forms, root_form_id, ctx, rows)
+
+    # Forms that no Ref reaches from the root are not in the menu; keep their settings under a marker.
+    root_title = forms[root_form_id][0]
+    for fid, (title, node) in forms.items():
+        if fid in visited:
+            continue
+        path = [root_title, ORPHAN_TAB, title]
+        for item in walk_all_items(node.children):
+            if item.op != "Ref":
+                add_setting(item, path, ctx, rows)
+    return tabs
+
+
+def parse_and_decode_all(
+    ifr_texts: list[str],
+    efivars: EfiVars,
+    include_missing: bool,
+) -> tuple[list[Setting], list[str]]:
+    """Decode every setting in the IFR with its menu path, and return the top-level tab titles."""
+    rows: dict[SettingKey, Setting] = {}
+    tabs: list[str] = []
+    for txt in ifr_texts:
+        varstores = collect_varstores(txt)
+        roots = parse_ifr_tree(txt)
+        ctx = EvalContext(
+            varstores=varstores,
+            qmap=index_questions(roots, varstores),
+            efivars=efivars,
+            include_missing=include_missing,
+            opts=FilterOptions(),
+        )
+        for formset in roots:
+            if formset.op == "FormSet":
+                tabs.extend(collect_formset_all(formset, ctx, rows))
+
+    ordered_tabs = list(dict.fromkeys(tabs))
+    return sorted(rows.values(), key=lambda s: (s["variable"], int(s["offset"], 16))), ordered_tabs
+
+
+def top_tab(row: Setting) -> str | None:
+    """Return the top-level tab title of a setting, or None if it has no menu path."""
+    path = row.get("form_path", [])
+    return path[1] if len(path) > 1 else None
+
+
+def print_tab_summary(tabs: list[str], visible: list[Setting], everything: list[Setting]) -> None:
+    """Print one row per top-level tab with its visible and total setting counts."""
+    names = [*tabs]
+    if any(top_tab(row) == ORPHAN_TAB for row in everything):
+        names.append(ORPHAN_TAB)
+    width = max((len(name) for name in names), default=3)
+    print(f"{'Tab':<{width}}  {'Visible':>7}  {'Total':>7}")
+    for name in names:
+        n_visible = sum(1 for row in visible if top_tab(row) == name)
+        n_total = sum(1 for row in everything if top_tab(row) == name)
+        print(f"{name:<{width}}  {n_visible:>7}  {n_total:>7}")
+
+
 def parse_and_decode_visible(
     ifr_texts: list[str],
     efivars: EfiVars,
@@ -748,6 +896,21 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Also exclude settings grayed out by GrayOutIf (default mode only)",
     )
+    parser.add_argument(
+        "--tab",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help=(
+            "Only output settings under this top-level BIOS tab, e.g. Settings or Overclocking. "
+            "Repeatable. Works with the default mode and with --all."
+        ),
+    )
+    parser.add_argument(
+        "--list-tabs",
+        action="store_true",
+        help="Print a table of all top-level BIOS tabs with visible and total setting counts, instead of JSON",
+    )
     parser.add_argument("--uefiextract", help="Path to uefiextract binary")
     parser.add_argument("--ifrextractor", help="Path to ifrextractor binary")
     return parser
@@ -765,16 +928,28 @@ def main() -> None:
 
     efivars = load_efivars(args.efivars)
     ifr_texts = extract_ifr_texts(args.firmware, uefiextract, ifrextractor, args.lang)
+    if args.list_tabs:
+        if args.all or args.tab or args.exclude_unknown or args.exclude_grayout or args.output:
+            parser.error("--list-tabs cannot be combined with --all, --tab, --exclude-* or -o")
+        visible_rows = parse_and_decode_visible(ifr_texts, efivars, args.include_missing, FilterOptions())
+        all_rows, tab_titles = parse_and_decode_all(ifr_texts, efivars, args.include_missing)
+        print_tab_summary(tab_titles, visible_rows, all_rows)
+        return
+
     if args.all:
         if args.exclude_unknown or args.exclude_grayout:
             parser.error("--exclude-unknown and --exclude-grayout cannot be combined with --all")
-        rows = parse_and_decode(ifr_texts, efivars, include_missing=args.include_missing)
+        rows, _ = parse_and_decode_all(ifr_texts, efivars, args.include_missing)
     else:
         filter_opts = FilterOptions(
             exclude_unknown=args.exclude_unknown,
             exclude_grayout=args.exclude_grayout,
         )
         rows = parse_and_decode_visible(ifr_texts, efivars, args.include_missing, filter_opts)
+
+    if args.tab:
+        wanted = set(args.tab)
+        rows = [row for row in rows if top_tab(row) in wanted]
 
     out_text = json.dumps(rows, ensure_ascii=False, indent=2) + "\n"
     if args.output:
