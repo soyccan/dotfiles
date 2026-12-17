@@ -45,6 +45,7 @@ VARSTORE_RE = re.compile(
 GET_RE = re.compile(rf"Get VarStoreId: {_HEX}, VarStoreInfo: {_HEX}, VarStoreType: {_HEX}")
 # EFI_IFR_TYPE_NUM_SIZE_8 through _64, followed by EFI_IFR_TYPE_BOOLEAN.
 GET_WIDTHS = {0: 1, 1: 2, 2: 4, 3: 8, 4: 1}
+IFR_NO_DATA = 2  # IFRExtractor-RS also returns nonzero for modules without forms.
 PROMPT_RE = re.compile(rf"(OneOf|CheckBox|Numeric) Prompt: {_QUOTED}")
 VARREF_RE = re.compile(rf"VarStoreId: {_HEX}, VarOffset: {_HEX}, Flags: [^,\s]+(?:, Size: (\d+))?")
 QUESTION_ID_RE = re.compile(rf"QuestionId: {_HEX}")
@@ -289,24 +290,42 @@ def extract_ifr_texts(fw_path: Path, uefiextract: str, ifrextractor: str) -> lis
         if not candidates:
             candidates = sorted(dump_dir.glob("**/*PE32 image section/body.bin"))
 
-        ifr_texts: list[str] = []
-        for body in candidates:
-            subprocess.run(  # noqa: S603
-                [ifrextractor, str(body), "lang", "en-US"],
-                check=False,
-                cwd=body.parent,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            for txt_file in sorted(body.parent.glob(f"{body.name}.*.uefi.ifr.txt")):
-                content = txt_file.read_text(encoding="utf-8", errors="replace")
-                if VARSTORE_RE.search(content):
-                    ifr_texts.append(content)
+        return extract_packages(candidates, ifrextractor)
 
-        if not ifr_texts:
-            msg = "no UEFI IFR form packages found in firmware image."
+
+def extract_packages(candidates: list[Path], ifrextractor: str) -> list[str]:
+    """Collect usable packages and report failed modules without flooding stderr."""
+    packages: list[str] = []
+    failures: list[str] = []
+    for body in candidates:
+        proc = subprocess.run(  # noqa: S603
+            [ifrextractor, str(body), "lang", "en-US"],
+            check=False,
+            cwd=body.parent,
+            capture_output=True,
+            text=True,
+            errors="replace",
+        )
+        if proc.returncode:
+            detail = proc.stderr.strip() or proc.stdout.strip() or "no diagnostic output"
+            if proc.returncode == IFR_NO_DATA and detail == "No IFR data found":
+                continue
+            failures.append(f"{body.parent.parent.name} (exit {proc.returncode}): {detail}")
+            continue
+        for txt_file in sorted(body.parent.glob(f"{body.name}.*.uefi.ifr.txt")):
+            content = txt_file.read_text(encoding="utf-8", errors="replace")
+            if VARSTORE_RE.search(content):
+                packages.append(content)
+
+    if failures:
+        msg = f"ifrextractor failed for {len(failures)}/{len(candidates)} modules. First failure: {failures[0]}"
+        if not packages:
             raise UefiToolError(msg)
-        return ifr_texts
+        print(f"Warning: results may be incomplete. {msg}", file=sys.stderr)
+    if not packages:
+        msg = "No supported IFR form packages found in firmware image."
+        raise UefiToolError(msg)
+    return packages
 
 
 def load_efivars(efivars_dir: Path, *, allow_missing: bool = False) -> EfiVars:
@@ -790,7 +809,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--search", metavar="TEXT", help="Case-insensitive substring of a prompt or menu path (e.g. Settings/Advanced)"
     )
-    parser.add_argument("--efivars", type=Path, default=EFIVARS_DIR, help="Path to efivars directory")
+    parser.add_argument(
+        "--efivars",
+        type=Path,
+        default=EFIVARS_DIR,
+        metavar="DIR",
+        help="Existing efivars directory (default: %(default)s). For offline decoding, use -a with an empty directory.",
+    )
     return parser
 
 
@@ -809,7 +834,8 @@ def run(args: argparse.Namespace) -> None:
 
     uefiextract = find_tool("uefiextract")
     ifrextractor = find_tool("ifrextractor")
-    efivars = load_efivars(args.efivars, allow_missing=bool(include & {"missing", "all"}))
+    allow_missing = "missing" not in exclude and bool(include & {"missing", "all"})
+    efivars = load_efivars(args.efivars, allow_missing=allow_missing)
     ifr_texts = extract_ifr_texts(args.firmware, uefiextract, ifrextractor)
 
     matches = filter_settings(decode_all_settings(ifr_texts, efivars), include, exclude, tabs, args.search)
