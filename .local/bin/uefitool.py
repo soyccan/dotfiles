@@ -38,7 +38,13 @@ _QUOTED = r'"((?:[^"\\]|\\.)*)"'
 _HEX = r"0x([0-9A-Fa-f]+)"
 _INT = r"(0x[0-9A-Fa-f]+|\d+)"
 
-VARSTORE_RE = re.compile(rf'VarStore Guid: ([0-9A-Fa-f-]+), VarStoreId: {_HEX}, Size: {_HEX}, Name: "([^"]+)"')
+VARSTORE_RE = re.compile(
+    rf"VarStore(?:Efi)? Guid: ([0-9A-Fa-f-]+), VarStoreId: {_HEX}, "
+    rf'(?:Attributes: 0x[0-9A-Fa-f]+, )?Size: {_HEX}, Name: "([^"]+)"'
+)
+GET_RE = re.compile(rf"Get VarStoreId: {_HEX}, VarStoreInfo: {_HEX}, VarStoreType: {_HEX}")
+# EFI_IFR_TYPE_NUM_SIZE_8 through _64, followed by EFI_IFR_TYPE_BOOLEAN.
+GET_WIDTHS = {0: 1, 1: 2, 2: 4, 3: 8, 4: 1}
 PROMPT_RE = re.compile(rf"(OneOf|CheckBox|Numeric) Prompt: {_QUOTED}")
 VARREF_RE = re.compile(rf"VarStoreId: {_HEX}, VarOffset: {_HEX}, Flags: [^,\s]+(?:, Size: (\d+))?")
 QUESTION_ID_RE = re.compile(rf"QuestionId: {_HEX}")
@@ -53,7 +59,7 @@ UINT_VAL_RE = re.compile(rf"Uint(?:8|16|32|64) Value: {_INT}")
 CONDITION_OPS = frozenset({"SuppressIf", "GrayOutIf", "DisableIf"})
 QUESTION_OPS = frozenset({"OneOf", "CheckBox", "Numeric", "String", "Password", "OrderedList"})
 UINT_OPS = frozenset({"Uint8", "Uint16", "Uint32", "Uint64"})
-QUESTION_EXPR_OPS = frozenset({"QuestionRef1", "EqIdVal", "EqIdValList"})
+REFERENCE_OPS = frozenset({"Get", "QuestionRef1", "EqIdVal", "EqIdValList"})
 UNARY_OPS = frozenset({"Not", "BitwiseNot"})
 LOGICAL_OPS = frozenset({"And", "Or"})
 BINARY_VALUE_OPS: dict[str, Callable[[int, int], int]] = {
@@ -67,12 +73,7 @@ BINARY_VALUE_OPS: dict[str, Callable[[int, int], int]] = {
     "BitwiseOr": operator.or_,
 }
 EXPRESSION_OPS = (
-    frozenset(BINARY_VALUE_OPS)
-    | LOGICAL_OPS
-    | UNARY_OPS
-    | UINT_OPS
-    | QUESTION_EXPR_OPS
-    | {"True", "False", "Conditional"}
+    frozenset(BINARY_VALUE_OPS) | LOGICAL_OPS | UNARY_OPS | UINT_OPS | REFERENCE_OPS | {"True", "False", "Conditional"}
 )
 
 INSTALL_HINTS = {
@@ -299,7 +300,7 @@ def extract_ifr_texts(fw_path: Path, uefiextract: str, ifrextractor: str) -> lis
             )
             for txt_file in sorted(body.parent.glob(f"{body.name}.*.uefi.ifr.txt")):
                 content = txt_file.read_text(encoding="utf-8", errors="replace")
-                if "VarStore Guid:" in content:
+                if VARSTORE_RE.search(content):
                     ifr_texts.append(content)
 
         if not ifr_texts:
@@ -437,6 +438,18 @@ def eval_binary_op(op: str, a: int | None, b: int | None) -> int | None:
     return fn(a, b) if fn else None
 
 
+def read_store_value(text: str, ctx: IfrContext) -> int | None:
+    """Read an IFR Get operand from a buffer store, leaving unsupported types unknown."""
+    match = GET_RE.match(text)
+    if not match:
+        return None
+    var = ctx.varstores.get(int(match[1], 16))
+    width = GET_WIDTHS.get(int(match[3], 16))
+    if var is None or width is None:
+        return None
+    return read_value(ctx.efivars.get(var), int(match[2], 16), width)
+
+
 def eval_question_expr(node: IfrNode, ctx: IfrContext) -> int | None:
     """Read or compare a referenced question, returning None if its value is unavailable."""
 
@@ -469,8 +482,8 @@ def eval_expr_step(node: IfrNode, stack: list[int | None], ctx: IfrContext) -> b
     elif op in UINT_OPS:
         um = UINT_VAL_RE.match(node.text)
         stack.append(int(um.group(1), 0) if um else None)
-    elif op in QUESTION_EXPR_OPS:
-        stack.append(eval_question_expr(node, ctx))
+    elif op in REFERENCE_OPS:
+        stack.append(read_store_value(node.text, ctx) if op == "Get" else eval_question_expr(node, ctx))
     elif op in UNARY_OPS:
         if not stack:
             return False
