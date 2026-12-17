@@ -119,6 +119,8 @@ EfiVars = dict[VarId, bytes]
 # "Access Level" question (QuestionId 0x159A): 0 = User, 1 = Administrator (per the IFR OneOf options).
 SYSTEM_ACCESS_VAR = VarId("SystemAccess", "e770bb69-bcb4-4d04-9e97-23ff9456feac")
 ACCESS_LEVEL_VALUES = {"user": 0, "admin": 1}
+DEFAULT_ACCESS = "user"
+DEFAULT_TABS = frozenset({"settings"})  # Top-level tab shown unless --tabs or --include all says otherwise.
 
 
 class QuestionRef(NamedTuple):
@@ -759,13 +761,14 @@ def build_parser() -> argparse.ArgumentParser:
     """Define the CLI options, defaults and usage examples."""
     parser = argparse.ArgumentParser(
         description=(
-            "Decode current Linux UEFI settings. By default, omit hidden and missing settings, "
-            "but keep unknown and grayed-out ones. Visibility is estimated from IFR, not the vendor GUI."
+            "Decode current Linux UEFI settings. By default, show the Settings tab as a normal user, "
+            "omit hidden and missing settings, but keep unknown and grayed-out ones. "
+            "Visibility is estimated from IFR, not the vendor GUI."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Examples:\n"
-            "  %(prog)s E7E03IMS.1I0 --tabs Settings --search wake\n"
+            "  %(prog)s E7E03IMS.1I0 --search wake\n"
             "  %(prog)s E7E03IMS.1I0 -a -f json -o settings.json\n"
             "  %(prog)s E7E03IMS.1I0 --include hidden --exclude visible,unknown\n"
             "  %(prog)s E7E03IMS.1I0 --access admin --search memory"
@@ -783,16 +786,22 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--tabs",
         action="append",
-        default=[],
+        default=None,
         metavar="NAMES",
-        help="Filter by top-level BIOS tab(s), comma-separated or repeatable (e.g. Settings,Overclocking)",
+        help=(
+            "Filter by top-level BIOS tab(s), comma-separated or repeatable (e.g. Settings,Overclocking). "
+            "Default: Settings, or all tabs with -a / --include all"
+        ),
     )
     parser.add_argument(
         "--include",
         action="append",
         default=[],
         metavar="ITEMS",
-        help="Include extra categories: hidden, missing, all (comma-separated or repeatable)",
+        help=(
+            "Include extra categories: hidden, missing, all (comma-separated or repeatable). "
+            "all also shows every tab unless --tabs is given"
+        ),
     )
     parser.add_argument(
         "--exclude",
@@ -810,7 +819,7 @@ def build_parser() -> argparse.ArgumentParser:
         dest="include",
         action="append_const",
         const="all",
-        help="Shortcut for --include all (hidden and missing)",
+        help="Shortcut for --include all (hidden and missing, and all tabs unless --tabs is given)",
     )
     parser.add_argument(
         "--search", metavar="TEXT", help="Case-insensitive substring of a prompt or menu path (e.g. Settings/Advanced)"
@@ -818,8 +827,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--access",
         choices=sorted(ACCESS_LEVEL_VALUES),
+        default=DEFAULT_ACCESS,
         help=(
-            "Assume the BIOS Access Level (SystemAccess, not readable from efivars). "
+            "Assume the BIOS Access Level (SystemAccess, not readable from efivars; default: %(default)s). "
             "Evaluates settings that are hidden or grayed out depending on user or administrator access."
         ),
     )
@@ -844,7 +854,12 @@ def run(args: argparse.Namespace) -> None:
 
     include = parse_csv_items(args.include, INCLUDE_CHOICES, "--include")
     exclude = parse_csv_items(args.exclude, EXCLUDE_CHOICES, "--exclude")
-    tabs = parse_csv_items(args.tabs, None, "--tabs")
+    if args.tabs is not None:
+        tabs = parse_csv_items(args.tabs, None, "--tabs")
+    elif "all" in include:
+        tabs = set()  # No tab filter: show every top-level tab.
+    else:
+        tabs = set(DEFAULT_TABS)
 
     uefiextract = find_tool("uefiextract")
     ifrextractor = find_tool("ifrextractor")
