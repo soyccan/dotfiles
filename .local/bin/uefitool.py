@@ -84,7 +84,8 @@ INSTALL_HINTS = {
 }
 
 TREE_LEGEND = (
-    "# Tags: [H] hidden or unreachable in IFR, [U] visibility unknown, [G] grayed out, [M] efivar missing/unreadable"
+    "# Tags: [H] hidden/unreachable in IFR, [U] visibility unknown, [G] grayed out, "
+    "[G?] grayout unknown, [M] value unavailable"
 )
 
 INCLUDE_CHOICES = frozenset({"hidden", "missing", "all"})
@@ -105,6 +106,9 @@ class VarId(NamedTuple):
     guid: str
 
 
+EfiVars = dict[VarId, bytes]
+
+
 class QuestionRef(NamedTuple):
     var: VarId
     offset: int
@@ -117,7 +121,7 @@ class Option(NamedTuple):
 
 
 class SettingKey(NamedTuple):
-    variable: str
+    variable: VarId
     offset: int
     prompt: str
     path: tuple[str, ...]
@@ -149,7 +153,7 @@ class MenuState:
 
 @dataclass(frozen=True)
 class Setting:
-    variable: str
+    variable: VarId
     offset: int
     bits: int
     type: str
@@ -157,7 +161,7 @@ class Setting:
     value: int | None
     value_text: str
     options: list[Option]
-    form_path: list[str]
+    form_path: tuple[str, ...]
     state: MenuState
 
     @property
@@ -166,7 +170,8 @@ class Setting:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "variable": self.variable,
+            "variable": self.variable.name,
+            "guid": self.variable.guid,
             "offset": f"0x{self.offset:04x}",
             "bits": self.bits,
             "type": self.type,
@@ -178,16 +183,6 @@ class Setting:
             "visibility": self.state.visibility,
             "grayout": self.state.grayout,
         }
-
-
-@dataclass(frozen=True)
-class EfiVars:
-    by_id: dict[VarId, bytes]
-    by_name: dict[str, bytes]
-
-    def payload(self, var: VarId) -> bytes | None:
-        payload = self.by_id.get(var)
-        return payload if payload is not None else self.by_name.get(var.name)
 
 
 @dataclass
@@ -220,7 +215,7 @@ class Form:
 @dataclass(frozen=True)
 class MenuPath:
     form_id: int
-    titles: list[str]
+    titles: tuple[str, ...]
     state: MenuState
     ancestors: frozenset[int] = frozenset()
 
@@ -290,8 +285,7 @@ def load_efivars(efivars_dir: Path) -> EfiVars:
         msg = f"efivars directory not found: {efivars_dir}"
         raise UefiToolError(msg)
 
-    by_id: dict[VarId, bytes] = {}
-    by_name: dict[str, bytes] = {}
+    by_id: EfiVars = {}
     for entry in efivars_dir.iterdir():
         parts = entry.name.rsplit("-", 5)
         if len(parts) != 6:
@@ -303,16 +297,15 @@ def load_efivars(efivars_dir: Path) -> EfiVars:
             continue
         if len(raw) < ATTRIBUTE_HEADER_SIZE:
             continue
-        payload = raw[ATTRIBUTE_HEADER_SIZE:]
-        by_id[var] = payload
-        by_name[var.name] = payload
-    return EfiVars(by_id=by_id, by_name=by_name)
+        by_id[var] = raw[ATTRIBUTE_HEADER_SIZE:]
+    return by_id
 
 
-def collect_varstores(txt: str) -> dict[int, VarId]:
+def collect_varstores(formset: IfrNode) -> dict[int, VarId]:
     varstores: dict[int, VarId] = {}
-    for m in VARSTORE_RE.finditer(txt):
-        varstores.setdefault(int(m.group(2), 16), VarId(m.group(4), m.group(1).lower()))
+    for node in formset.children:
+        if m := VARSTORE_RE.match(node.text):
+            varstores[int(m[2], 16)] = VarId(m[4], m[1].lower())
     return varstores
 
 
@@ -411,7 +404,7 @@ def eval_binary_op(op: str, a: int | None, b: int | None) -> int | None:
 def eval_question_expr(node: IfrNode, ctx: IfrContext) -> int | None:
     def qval(qid: int) -> int | None:
         qref = ctx.qmap.get(qid)
-        return None if qref is None else read_value(ctx.efivars.payload(qref.var), qref.offset, qref.nbytes)
+        return None if qref is None else read_value(ctx.efivars.get(qref.var), qref.offset, qref.nbytes)
 
     if node.op == "QuestionRef1":
         qm = QUESTION_REF1_RE.match(node.text)
@@ -487,7 +480,7 @@ def walk_scope(
 def decode_question_node(
     node: IfrNode,
     ctx: IfrContext,
-    path: list[str],
+    path: tuple[str, ...],
     state: MenuState,
 ) -> Setting | None:
     varref = parse_varref(node.text, ctx.varstores)
@@ -503,9 +496,9 @@ def decode_question_node(
         if option_state.visibility != "hidden"
         if (mo := OPTION_RE.match(child.text))
     ]
-    raw_val = read_value(ctx.efivars.payload(var), voff, max(1, bits // 8))
+    raw_val = read_value(ctx.efivars.get(var), voff, max(1, bits // 8))
     return Setting(
-        variable=var.name,
+        variable=var,
         offset=voff,
         bits=bits,
         type=kind,
@@ -518,30 +511,39 @@ def decode_question_node(
     )
 
 
+def child_paths(path: MenuPath, forms: dict[int, Form], ctx: IfrContext) -> Iterator[MenuPath]:
+    ancestors = path.ancestors | {path.form_id}
+    for item, state in walk_scope(forms[path.form_id].node.children, ctx, path.state):
+        if not (ref := REF_FORM_RE.match(item.text)):
+            continue
+        target = int(ref[2], 16)
+        if target in forms and target not in ancestors:
+            form = forms[target]
+            titles = (*path.titles, form.title or ref[1])
+            yield MenuPath(target, titles, state.merge(form.state), ancestors)
+
+
 def walk_paths(forms: dict[int, Form], ctx: IfrContext) -> Iterator[MenuPath]:
-    """Keep alternate paths until filtering. Only a link back to an ancestor is a cycle."""
+    """Expand each distinct path once, preserving alternate routes and condition states."""
     if not forms:
         return
     root_id = next(iter(forms))
     root = forms[root_id]
-    queue = deque([MenuPath(root_id, [root.title], root.state)])
+    queue = deque([MenuPath(root_id, (root.title,), root.state)])
+    seen = set(queue)
     reached: set[int] = set()
     while queue:
         path = queue.popleft()
         reached.add(path.form_id)
         yield path
-        ancestors = path.ancestors | {path.form_id}
-        for item, state in walk_scope(forms[path.form_id].node.children, ctx, path.state):
-            if ref := REF_FORM_RE.match(item.text):
-                target = int(ref[2], 16)
-                if target in forms and target not in ancestors:
-                    form = forms[target]
-                    titles = [*path.titles, form.title or ref[1]]
-                    queue.append(MenuPath(target, titles, state.merge(form.state), ancestors))
+        for child in child_paths(path, forms, ctx):
+            if child not in seen:
+                seen.add(child)
+                queue.append(child)
 
     for fid, form in forms.items():
         if fid not in reached:
-            titles = [root.title, ORPHAN_TAB, form.title]
+            titles = (root.title, ORPHAN_TAB, form.title)
             yield MenuPath(fid, titles, MenuState("hidden", form.state.grayout))
 
 
@@ -559,12 +561,12 @@ def collect_formset(formset: IfrNode, ctx: IfrContext) -> Iterator[Setting]:
 
 def decode_all_settings(ifr_texts: list[str], efivars: EfiVars) -> Iterator[Setting]:
     for txt in ifr_texts:
-        varstores = collect_varstores(txt)
-        roots = parse_ifr_tree(txt)
-        ctx = IfrContext(varstores=varstores, qmap=index_questions(roots, varstores), efivars=efivars)
-        for formset in roots:
-            if formset.op == "FormSet":
-                yield from collect_formset(formset, ctx)
+        for formset in parse_ifr_tree(txt):
+            if formset.op != "FormSet":
+                continue
+            varstores = collect_varstores(formset)
+            ctx = IfrContext(varstores, index_questions(formset.children, varstores), efivars)
+            yield from collect_formset(formset, ctx)
 
 
 def parse_csv_items(values: list[str], allowed: frozenset[str] | None, flag: str) -> set[str]:
@@ -595,6 +597,8 @@ def filter_settings(
             continue
         if row.state.visibility in exclude or (row.value is None and "missing" in exclude):
             continue
+        if row.state.grayout == "unknown" and "unknown" in exclude:
+            continue
         if row.state.grayout == "yes" and "grayout" in exclude:
             continue
         if tabs and (row.top_tab or "").casefold() not in tabs:
@@ -608,7 +612,7 @@ def deduplicate(rows: Iterable[Setting], *, per_path: bool) -> list[Setting]:
     """Tree keeps each matching path; JSON keeps the best matching path per setting."""
     best: dict[SettingKey, Setting] = {}
     for row in rows:
-        path = tuple(row.form_path) if per_path else ()
+        path = row.form_path if per_path else ()
         key = SettingKey(row.variable, row.offset, row.prompt, path)
         if key not in best or row.state.rank > best[key].state.rank:
             best[key] = row
@@ -624,6 +628,8 @@ def format_setting_line(row: Setting) -> str:
         tags.append("[U]")
     if row.state.grayout == "yes":
         tags.append("[G]")
+    elif row.state.grayout == "unknown":
+        tags.append("[G?]")
     if row.value is None:
         tags.append("[M]")
     suffix = f" {''.join(tags)}" if tags else ""
@@ -693,7 +699,10 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="ITEMS",
-        help="Remove visible, hidden, missing, unknown or grayout after inclusion (comma-separated or repeatable)",
+        help=(
+            "Remove visible, hidden, missing, unknown or grayout (comma-separated or repeatable). "
+            "Unknown matches [U] or [G?]; grayout matches [G]."
+        ),
     )
     parser.add_argument(
         "-a",
