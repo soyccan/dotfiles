@@ -309,13 +309,15 @@ def extract_ifr_texts(fw_path: Path, uefiextract: str, ifrextractor: str) -> lis
         return ifr_texts
 
 
-def load_efivars(efivars_dir: Path) -> EfiVars:
+def load_efivars(efivars_dir: Path, *, allow_missing: bool = False) -> EfiVars:
     """Load accessible UEFI variables and strip their attribute headers."""
     if not efivars_dir.is_dir():
         msg = f"efivars directory not found: {efivars_dir}"
         raise UefiToolError(msg)
 
     by_id: EfiVars = {}
+    failures = 0
+    reason = "no variable files found"
     for entry in efivars_dir.iterdir():
         parts = entry.name.rsplit("-", GUID_GROUPS)
         if len(parts) != GUID_GROUPS + 1:
@@ -323,11 +325,20 @@ def load_efivars(efivars_dir: Path) -> EfiVars:
         var = VarId(parts[0], "-".join(parts[1:]).lower())
         try:
             raw = entry.read_bytes()
-        except OSError:
+        except OSError as exc:
+            failures += 1
+            reason = str(exc)
             continue
         if len(raw) < ATTRIBUTE_HEADER_SIZE:
+            failures += 1
+            reason = f"truncated attribute header: {entry.name}"
             continue
         by_id[var] = raw[ATTRIBUTE_HEADER_SIZE:]
+    if not by_id:
+        msg = f"No readable EFI variables in {efivars_dir} ({failures} failed): {reason}"
+        if not allow_missing:
+            raise UefiToolError(msg)
+        print(f"Warning: {msg}. Showing settings without current values.", file=sys.stderr)
     return by_id
 
 
@@ -788,6 +799,9 @@ def run(args: argparse.Namespace) -> None:
     if not args.firmware.is_file():
         msg = f"firmware file not found: {args.firmware}"
         raise UefiToolError(msg)
+    if args.output and args.output.exists() and args.output.samefile(args.firmware):
+        msg = "Output must not overwrite the input firmware. Choose a different -o path."
+        raise UefiToolError(msg)
 
     include = parse_csv_items(args.include, INCLUDE_CHOICES, "--include")
     exclude = parse_csv_items(args.exclude, EXCLUDE_CHOICES, "--exclude")
@@ -795,7 +809,7 @@ def run(args: argparse.Namespace) -> None:
 
     uefiextract = find_tool("uefiextract")
     ifrextractor = find_tool("ifrextractor")
-    efivars = load_efivars(args.efivars)
+    efivars = load_efivars(args.efivars, allow_missing=bool(include & {"missing", "all"}))
     ifr_texts = extract_ifr_texts(args.firmware, uefiextract, ifrextractor)
 
     matches = filter_settings(decode_all_settings(ifr_texts, efivars), include, exclude, tabs, args.search)
