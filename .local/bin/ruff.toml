@@ -1,0 +1,61 @@
+# Standalone Python CLI tools.
+target-version = "py311"  # Only suggest syntax supported by Python 3.11 or later.
+line-length = 120         # Formatter wrapping target, not a hard lint limit.
+
+[lint]
+# Opt in by family so new, unrelated rule sets don't change the policy on upgrade.
+select = [
+    # Style and documentation
+    "E4",  # Check import placement and multiple imports on one line.
+    "E7",  # Flag problematic statements, comparisons and ambiguous names.
+    "E9",  # Flag serious runtime errors such as raising NotImplemented.
+    "F",   # Detect undefined names, unused imports, unused locals and other Pyflakes errors.
+    "W",   # Check whitespace, line endings and invalid escape sequences.
+    "I",   # Sort and group imports.
+    "N",   # Enforce PEP 8 naming conventions.
+    "D",   # Check public docstrings for presence, layout, wording and section formatting.
+
+    # Compatibility and typing
+    "UP",  # Replace outdated Python idioms with modern equivalents.
+    "FA",  # Check when newer annotation syntax needs postponed evaluation.
+    "ANN", # Check function parameter and return annotations, including use of Any.
+    "TC",  # Separate type-only imports from imports needed at runtime.
+    "PYI", # Check type stubs and typing constructs such as TypeVar and Literal.
+
+    # Correctness and runtime behavior
+    "B",     # Catch common bugs such as mutable defaults and late-bound loop variables.
+    "A",     # Detect names that shadow Python built-ins.
+    "BLE",   # Flag overly broad exception handlers.
+    "EXE",   # Check shebangs against executable permissions.
+    "S",     # Flag risky APIs and patterns such as unsafe subprocess calls.
+    "ASYNC", # Detect blocking calls and other mistakes in asynchronous code.
+    "DTZ",   # Flag datetime operations that omit timezone information.
+
+    # Complexity and readability
+    "C90",  # Limit branching complexity per function (see lint.mccabe below).
+    "PL",   # Pylint checks include excessive arguments, branches and magic values in comparisons (PLR2004).
+    "FBT",  # Flag ambiguous boolean parameters, defaults and positional arguments.
+    "C4",   # Simplify unnecessary comprehensions and collection conversions.
+    "SIM",  # Simplify redundant conditions, loops and nested control flow.
+    "RET",  # Detect inconsistent returns and unnecessary branches after a return.
+    "PIE",  # Remove redundant constructs such as needless pass statements.
+    "PTH",  # Prefer pathlib over equivalent os.path and file operations.
+    "PERF", # Flag unnecessary work in loops and collection construction.
+    "FURB", # Suggest simpler Python idioms and standard library helpers.
+
+    # Exceptions and maintenance
+    "EM",  # Keep inline message literals and formatting out of raise statements.
+    "TRY", # Check exception handling, re-raising and exception logging.
+    "T10", # Catch leftover debugger imports and breakpoints.
+    "TID", # Enforce import restrictions, including parent-relative imports.
+    "ARG", # Flag unused function and method arguments.
+    "RUF", # Ruff-specific checks, including unused noqa directives and ambiguous Unicode.
+]
+ignore = [
+    "D203",   # Prefer D211: no blank line between a class header and its docstring.
+    "D213",   # Prefer D212: start a multiline summary on the opening quote line.
+    "FBT001", # Allow positional bool annotations; still flag positional True/False calls.
+]
+
+[lint.mccabe]
+max-complexity = 10  # C901 flags functions with cyclomatic complexity above 10.

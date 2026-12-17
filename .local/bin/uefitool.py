@@ -29,6 +29,9 @@ if TYPE_CHECKING:
 
 EFIVARS_DIR = Path("/sys/firmware/efi/efivars")
 ATTRIBUTE_HEADER_SIZE = 4  # each efivars file starts with a 4-byte attribute field
+GUID_GROUPS = 5  # Hyphen-separated groups after the variable name.
+BINARY_ARITY = 2
+CONDITIONAL_ARITY = 3
 ORPHAN_TAB = "(not linked from menu)"
 
 _QUOTED = r'"((?:[^"\\]|\\.)*)"'
@@ -102,6 +105,8 @@ class UefiToolError(RuntimeError):
 
 
 class VarId(NamedTuple):
+    """Identify a UEFI variable by name and lowercase vendor GUID."""
+
     name: str
     guid: str
 
@@ -110,17 +115,23 @@ EfiVars = dict[VarId, bytes]
 
 
 class QuestionRef(NamedTuple):
+    """Locate a question's stored value by variable, byte offset and byte count."""
+
     var: VarId
     offset: int
     nbytes: int
 
 
 class Option(NamedTuple):
+    """Pair a menu label with its stored integer value."""
+
     label: str
     value: int
 
 
 class SettingKey(NamedTuple):
+    """Identify duplicate settings, optionally distinguishing menu paths."""
+
     variable: VarId
     offset: int
     prompt: str
@@ -129,21 +140,25 @@ class SettingKey(NamedTuple):
 
 @dataclass(frozen=True)
 class MenuState:
+    """Visibility and grayout restrictions inherited along one menu path."""
+
     visibility: Visibility = "visible"
     grayout: GrayOutState = "no"
 
     @property
     def rank(self) -> tuple[int, int]:
+        """Prefer visible paths first, then paths without grayout restrictions."""
         return VIS_RANK[self.visibility], GRAYOUT_RANK[self.grayout]
 
     def merge(self, other: MenuState) -> MenuState:
-        """An enclosing restriction applies even when a child has no restrictions."""
+        """Keep the stricter of the two states for each restriction."""
         return MenuState(
             min(self.visibility, other.visibility, key=VIS_RANK.__getitem__),
             min(self.grayout, other.grayout, key=GRAYOUT_RANK.__getitem__),
         )
 
     def apply(self, op: str, condition: bool | None) -> MenuState:
+        """Apply an IFR condition, treating None as an unknown result."""
         if condition is False:
             return self
         if op == "GrayOutIf":
@@ -153,6 +168,8 @@ class MenuState:
 
 @dataclass(frozen=True)
 class Setting:
+    """A decoded question and its state along one menu path."""
+
     variable: VarId
     offset: int
     bits: int
@@ -166,9 +183,11 @@ class Setting:
 
     @property
     def top_tab(self) -> str | None:
+        """Return the first menu below the root, if present."""
         return self.form_path[1] if len(self.form_path) > 1 else None
 
     def to_dict(self) -> dict[str, Any]:
+        """Prepare a JSON record with a hexadecimal byte offset."""
         return {
             "variable": self.variable.name,
             "guid": self.variable.guid,
@@ -187,6 +206,8 @@ class Setting:
 
 @dataclass
 class IfrNode:
+    """One IFR opcode with its original text and nested instructions."""
+
     op: str
     text: str
     children: list[IfrNode] = field(default_factory=list)
@@ -194,6 +215,8 @@ class IfrNode:
 
 @dataclass(frozen=True)
 class IfrContext:
+    """FormSet-local identifiers and the current UEFI variable snapshot."""
+
     varstores: dict[int, VarId]
     qmap: dict[int, QuestionRef]
     efivars: EfiVars
@@ -201,12 +224,16 @@ class IfrContext:
 
 @dataclass
 class TreeNode:
+    """A display menu grouping settings and submenus by title."""
+
     children: dict[str, TreeNode] = field(default_factory=dict)
     settings: list[Setting] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
 class Form:
+    """An indexed form with the restrictions surrounding its definition."""
+
     title: str
     node: IfrNode
     state: MenuState
@@ -214,6 +241,8 @@ class Form:
 
 @dataclass(frozen=True)
 class MenuPath:
+    """A route to a form, including ancestor IDs for cycle detection."""
+
     form_id: int
     titles: tuple[str, ...]
     state: MenuState
@@ -280,15 +309,15 @@ def extract_ifr_texts(fw_path: Path, uefiextract: str, ifrextractor: str) -> lis
 
 
 def load_efivars(efivars_dir: Path) -> EfiVars:
-    """Read readable UEFI variable payloads with the 4-byte attribute header stripped."""
+    """Load accessible UEFI variables and strip their attribute headers."""
     if not efivars_dir.is_dir():
         msg = f"efivars directory not found: {efivars_dir}"
         raise UefiToolError(msg)
 
     by_id: EfiVars = {}
     for entry in efivars_dir.iterdir():
-        parts = entry.name.rsplit("-", 5)
-        if len(parts) != 6:
+        parts = entry.name.rsplit("-", GUID_GROUPS)
+        if len(parts) != GUID_GROUPS + 1:
             continue
         var = VarId(parts[0], "-".join(parts[1:]).lower())
         try:
@@ -302,6 +331,7 @@ def load_efivars(efivars_dir: Path) -> EfiVars:
 
 
 def collect_varstores(formset: IfrNode) -> dict[int, VarId]:
+    """Map local VarStore IDs to UEFI variable identities."""
     varstores: dict[int, VarId] = {}
     for node in formset.children:
         if m := VARSTORE_RE.match(node.text):
@@ -310,6 +340,7 @@ def collect_varstores(formset: IfrNode) -> dict[int, VarId]:
 
 
 def parse_varref(text: str, varstores: dict[int, VarId]) -> tuple[VarId, int, int] | None:
+    """Resolve a question's variable, byte offset and width in bits."""
     vm = VARREF_RE.search(text)
     if not vm:
         return None
@@ -322,12 +353,14 @@ def parse_varref(text: str, varstores: dict[int, VarId]) -> tuple[VarId, int, in
 
 
 def read_value(payload: bytes | None, offset: int, nbytes: int) -> int | None:
+    """Read an unsigned little-endian value or return None for missing or truncated data."""
     if payload is None or offset + nbytes > len(payload):
         return None
     return int.from_bytes(payload[offset : offset + nbytes], "little")
 
 
 def describe_value(kind: str, raw_val: int | None, opts: list[Option]) -> str:
+    """Return the checkbox or option label, or an empty string if unavailable."""
     if raw_val is None:
         return ""
     if kind == "CheckBox" and not opts:
@@ -363,6 +396,7 @@ def parse_ifr_tree(txt: str) -> list[IfrNode]:
 
 
 def index_questions(nodes: list[IfrNode], varstores: dict[int, VarId]) -> dict[int, QuestionRef]:
+    """Index stored questions by ID for condition evaluation within one FormSet."""
     qmap: dict[int, QuestionRef] = {}
     stack = list(nodes)
     while stack:
@@ -380,6 +414,7 @@ def index_questions(nodes: list[IfrNode], varstores: dict[int, VarId]) -> dict[i
 
 
 def flatten_expr(node: IfrNode) -> list[IfrNode]:
+    """Flatten nested expression opcodes into stack evaluation order."""
     out = [node]
     for child in node.children:
         out.extend(flatten_expr(child))
@@ -387,6 +422,7 @@ def flatten_expr(node: IfrNode) -> list[IfrNode]:
 
 
 def eval_binary_op(op: str, a: int | None, b: int | None) -> int | None:
+    """Evaluate a binary operation, allowing And and Or to resolve some unknown inputs."""
     if op == "And":
         if a == 0 or b == 0:
             return 0
@@ -402,6 +438,8 @@ def eval_binary_op(op: str, a: int | None, b: int | None) -> int | None:
 
 
 def eval_question_expr(node: IfrNode, ctx: IfrContext) -> int | None:
+    """Read or compare a referenced question, returning None if its value is unavailable."""
+
     def qval(qid: int) -> int | None:
         qref = ctx.qmap.get(qid)
         return None if qref is None else read_value(ctx.efivars.get(qref.var), qref.offset, qref.nbytes)
@@ -439,12 +477,12 @@ def eval_expr_step(node: IfrNode, stack: list[int | None], ctx: IfrContext) -> b
         a = stack.pop()
         stack.append(None if a is None else (int(not a) if op == "Not" else ~a))
     elif op == "Conditional":
-        if len(stack) < 3:
+        if len(stack) < CONDITIONAL_ARITY:
             return False
         c, b, a = stack.pop(), stack.pop(), stack.pop()
         stack.append(None if a is None else (b if a else c))
     elif op in BINARY_VALUE_OPS or op in LOGICAL_OPS:
-        if len(stack) < 2:
+        if len(stack) < BINARY_ARITY:
             return False
         b, a = stack.pop(), stack.pop()
         stack.append(eval_binary_op(op, a, b))
@@ -454,6 +492,7 @@ def eval_expr_step(node: IfrNode, stack: list[int | None], ctx: IfrContext) -> b
 
 
 def eval_expr_node(expr_root: IfrNode, ctx: IfrContext) -> bool | None:
+    """Evaluate an IFR condition or return None for an indeterminate or malformed expression."""
     stack: list[int | None] = []
     for node in flatten_expr(expr_root):
         if not eval_expr_step(node, stack, ctx):
@@ -483,6 +522,7 @@ def decode_question_node(
     path: tuple[str, ...],
     state: MenuState,
 ) -> Setting | None:
+    """Decode a supported question with its current value and unsuppressed options."""
     varref = parse_varref(node.text, ctx.varstores)
     pm = PROMPT_RE.match(node.text)
     if varref is None or not pm:
@@ -512,6 +552,7 @@ def decode_question_node(
 
 
 def child_paths(path: MenuPath, forms: dict[int, Form], ctx: IfrContext) -> Iterator[MenuPath]:
+    """Follow local form references without revisiting an ancestor."""
     ancestors = path.ancestors | {path.form_id}
     for item, state in walk_scope(forms[path.form_id].node.children, ctx, path.state):
         if not (ref := REF_FORM_RE.match(item.text)):
@@ -548,6 +589,7 @@ def walk_paths(forms: dict[int, Form], ctx: IfrContext) -> Iterator[MenuPath]:
 
 
 def collect_formset(formset: IfrNode, ctx: IfrContext) -> Iterator[Setting]:
+    """Yield settings for each menu path, including unlinked forms."""
     forms = {
         int(match[1], 16): Form(match[2], node, state)
         for node, state in walk_scope(formset.children, ctx)
@@ -560,6 +602,7 @@ def collect_formset(formset: IfrNode, ctx: IfrContext) -> Iterator[Setting]:
 
 
 def decode_all_settings(ifr_texts: list[str], efivars: EfiVars) -> Iterator[Setting]:
+    """Decode each FormSet independently so local identifiers cannot collide."""
     for txt in ifr_texts:
         for formset in parse_ifr_tree(txt):
             if formset.op != "FormSet":
@@ -570,6 +613,7 @@ def decode_all_settings(ifr_texts: list[str], efivars: EfiVars) -> Iterator[Sett
 
 
 def parse_csv_items(values: list[str], allowed: frozenset[str] | None, flag: str) -> set[str]:
+    """Normalize repeated comma-separated arguments and reject unsupported choices."""
     items = {part.strip().casefold() for v in values for part in v.split(",") if part.strip()}
     if allowed is not None:
         invalid = sorted(items - allowed)
@@ -586,6 +630,7 @@ def filter_settings(
     tabs: set[str],
     search: str | None,
 ) -> Iterator[Setting]:
+    """Filter individual menu paths before choosing among duplicate settings."""
     if "all" in include:
         include = include | {"hidden", "missing"}
     needle = search.casefold() if search else None
@@ -609,7 +654,7 @@ def filter_settings(
 
 
 def deduplicate(rows: Iterable[Setting], *, per_path: bool) -> list[Setting]:
-    """Tree keeps each matching path; JSON keeps the best matching path per setting."""
+    """Keep the highest-ranked match per path for tree output or per setting for JSON."""
     best: dict[SettingKey, Setting] = {}
     for row in rows:
         path = row.form_path if per_path else ()
@@ -620,6 +665,7 @@ def deduplicate(rows: Iterable[Setting], *, per_path: bool) -> list[Setting]:
 
 
 def format_setting_line(row: Setting) -> str:
+    """Format a setting with its label or raw value and applicable state tags."""
     val = row.value_text or (str(row.value) if row.value is not None else "(missing)")
     tags: list[str] = []
     if row.state.visibility == "hidden":
@@ -637,6 +683,7 @@ def format_setting_line(row: Setting) -> str:
 
 
 def format_tree(rows: list[Setting]) -> str:
+    """Render the tag legend followed by nested menus or an empty-result message."""
     if not rows:
         return f"{TREE_LEGEND}\nNo matching settings.\n"
 
@@ -661,6 +708,7 @@ def format_tree(rows: list[Setting]) -> str:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    """Define the CLI options, defaults and usage examples."""
     parser = argparse.ArgumentParser(
         description=(
             "Decode current Linux UEFI settings. By default, omit hidden and missing settings, "
@@ -723,6 +771,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def run(args: argparse.Namespace) -> None:
+    """Decode and filter firmware settings, then write the requested output format."""
     if not args.firmware.is_file():
         msg = f"firmware file not found: {args.firmware}"
         raise UefiToolError(msg)
@@ -752,6 +801,7 @@ def run(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
+    """Run the CLI and report expected failures without a traceback."""
     try:
         run(build_parser().parse_args())
     except (UefiToolError, OSError) as exc:
