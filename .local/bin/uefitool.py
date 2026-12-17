@@ -115,6 +115,11 @@ class VarId(NamedTuple):
 
 EfiVars = dict[VarId, bytes]
 
+# SystemAccess is set by the firmware at runtime and is not in efivarfs. Its value drives the
+# "Access Level" question (QuestionId 0x159A): 0 = User, 1 = Administrator (per the IFR OneOf options).
+SYSTEM_ACCESS_VAR = VarId("SystemAccess", "e770bb69-bcb4-4d04-9e97-23ff9456feac")
+ACCESS_LEVEL_VALUES = {"user": 0, "admin": 1}
+
 
 class QuestionRef(NamedTuple):
     """Locate a question's stored value by variable, byte offset and byte count."""
@@ -762,7 +767,8 @@ def build_parser() -> argparse.ArgumentParser:
             "Examples:\n"
             "  %(prog)s E7E03IMS.1I0 --tabs Settings --search wake\n"
             "  %(prog)s E7E03IMS.1I0 -a -f json -o settings.json\n"
-            "  %(prog)s E7E03IMS.1I0 --include hidden --exclude visible,unknown"
+            "  %(prog)s E7E03IMS.1I0 --include hidden --exclude visible,unknown\n"
+            "  %(prog)s E7E03IMS.1I0 --access admin --search memory"
         ),
     )
     parser.add_argument("firmware", type=Path, help="Path to BIOS/UEFI firmware binary (e.g. E7E03IMS.1I0)")
@@ -810,6 +816,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--search", metavar="TEXT", help="Case-insensitive substring of a prompt or menu path (e.g. Settings/Advanced)"
     )
     parser.add_argument(
+        "--access",
+        choices=sorted(ACCESS_LEVEL_VALUES),
+        help=(
+            "Assume the BIOS Access Level (SystemAccess, not readable from efivars). "
+            "Evaluates settings that are hidden or grayed out depending on user or administrator access."
+        ),
+    )
+    parser.add_argument(
         "--efivars",
         type=Path,
         default=EFIVARS_DIR,
@@ -836,6 +850,9 @@ def run(args: argparse.Namespace) -> None:
     ifrextractor = find_tool("ifrextractor")
     allow_missing = "missing" not in exclude and bool(include & {"missing", "all"})
     efivars = load_efivars(args.efivars, allow_missing=allow_missing)
+    if args.access:
+        efivars[SYSTEM_ACCESS_VAR] = bytes([ACCESS_LEVEL_VALUES[args.access]])
+        print(f"Assuming SystemAccess={args.access} (--access); not read from firmware.", file=sys.stderr)
     ifr_texts = extract_ifr_texts(args.firmware, uefiextract, ifrextractor)
 
     matches = filter_settings(decode_all_settings(ifr_texts, efivars), include, exclude, tabs, args.search)
