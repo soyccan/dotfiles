@@ -37,7 +37,7 @@ _INT = r"(0x[0-9A-Fa-f]+|\d+)"
 
 VARSTORE_RE = re.compile(rf'VarStore Guid: ([0-9A-Fa-f-]+), VarStoreId: {_HEX}, Size: {_HEX}, Name: "([^"]+)"')
 PROMPT_RE = re.compile(rf"(OneOf|CheckBox|Numeric) Prompt: {_QUOTED}")
-VARREF_RE = re.compile(rf"VarStoreId: {_HEX}, VarOffset: {_HEX}, Flags: \S+(?:, Size: (\d+))?")
+VARREF_RE = re.compile(rf"VarStoreId: {_HEX}, VarOffset: {_HEX}, Flags: [^,\s]+(?:, Size: (\d+))?")
 QUESTION_ID_RE = re.compile(rf"QuestionId: {_HEX}")
 OPTION_RE = re.compile(rf"OneOfOption Option: {_QUOTED} Value: {_INT}")
 FORM_RE = re.compile(rf"Form FormId: {_HEX}, Title: {_QUOTED}")
@@ -603,7 +603,7 @@ def filter_settings(
             continue
         if tabs and (row.top_tab or "").casefold() not in tabs:
             continue
-        if needle and needle not in row.prompt.casefold() and not any(needle in p.casefold() for p in row.form_path):
+        if needle and needle not in row.prompt.casefold() and needle not in "/".join(row.form_path).casefold():
             continue
         yield row
 
@@ -637,6 +637,9 @@ def format_setting_line(row: Setting) -> str:
 
 
 def format_tree(rows: list[Setting]) -> str:
+    if not rows:
+        return f"{TREE_LEGEND}\nNo matching settings.\n"
+
     root = TreeNode()
     for row in rows:
         cur = root
@@ -712,7 +715,9 @@ def build_parser() -> argparse.ArgumentParser:
         const="all",
         help="Shortcut for --include all (hidden and missing)",
     )
-    parser.add_argument("--search", metavar="TEXT", help="Case-insensitive substring match on prompt or menu path")
+    parser.add_argument(
+        "--search", metavar="TEXT", help="Case-insensitive substring of a prompt or menu path (e.g. Settings/Advanced)"
+    )
     parser.add_argument("--efivars", type=Path, default=EFIVARS_DIR, help="Path to efivars directory")
     return parser
 
@@ -749,7 +754,7 @@ def run(args: argparse.Namespace) -> None:
 def main() -> None:
     try:
         run(build_parser().parse_args())
-    except UefiToolError as exc:
+    except (UefiToolError, OSError) as exc:
         sys.exit(f"Error: {exc}")
 
 
