@@ -21,6 +21,7 @@ import sys
 import tempfile
 from collections import deque
 from dataclasses import dataclass, field
+from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
@@ -88,13 +89,26 @@ INSTALL_HINTS = {
     "uefiextract": "\nInstall with: sudo apt install uefitool-cli",
 }
 
-TREE_LEGEND = (
-    "# Tags: [H] hidden/unreachable in IFR, [U] visibility unknown, [G] grayed out, "
-    "[G?] grayout unknown, [M] value unavailable"
-)
 
-INCLUDE_CHOICES = frozenset({"hidden", "missing", "all"})
-EXCLUDE_CHOICES = frozenset({"visible", "hidden", "missing", "unknown", "grayout"})
+class Tag(StrEnum):
+    """Name a filterable property of a menu path."""
+
+    HIDDEN = "hidden"
+    HIDDEN_UNKNOWN = "hidden-unknown"
+    GRAYED = "grayed"
+    GRAYED_UNKNOWN = "grayed-unknown"
+    MISSING = "missing"
+
+
+TAG_LABELS = {
+    Tag.HIDDEN: ("[H]", "hidden/unreachable in IFR"),
+    Tag.HIDDEN_UNKNOWN: ("[H?]", "visibility unknown"),
+    Tag.GRAYED: ("[G]", "grayed out"),
+    Tag.GRAYED_UNKNOWN: ("[G?]", "grayout unknown"),
+    Tag.MISSING: ("[M]", "value unavailable"),
+}
+TREE_LEGEND = "# Tags: " + ", ".join(f"{symbol} {label}" for symbol, label in TAG_LABELS.values())
+DEFAULT_EXCLUDED = frozenset({Tag.HIDDEN, Tag.MISSING})
 
 Visibility = Literal["visible", "unknown", "hidden"]
 GrayOutState = Literal["no", "yes", "unknown"]
@@ -115,12 +129,11 @@ class VarId(NamedTuple):
 
 EfiVars = dict[VarId, bytes]
 
-# SystemAccess is set by the firmware at runtime and is not in efivarfs. Its value drives the
-# "Access Level" question (QuestionId 0x159A): 0 = User, 1 = Administrator (per the IFR OneOf options).
+# The MSI IFR suppresses the User label at 0 and the Administrator label at 1.
 SYSTEM_ACCESS_VAR = VarId("SystemAccess", "e770bb69-bcb4-4d04-9e97-23ff9456feac")
-ACCESS_LEVEL_VALUES = {"user": 0, "admin": 1}
-DEFAULT_ACCESS = "user"
-DEFAULT_TABS = frozenset({"settings"})  # Top-level tab shown unless --tabs or --include all says otherwise.
+ACCESS_LEVEL_VALUES = {"admin": 0, "user": 1}
+DEFAULT_ACCESS = "admin"
+DEFAULT_TAB = "Settings"
 
 
 class QuestionRef(NamedTuple):
@@ -195,7 +208,23 @@ class Setting:
         """Return the first menu below the root, if present."""
         return self.form_path[1] if len(self.form_path) > 1 else None
 
-    def to_dict(self) -> dict[str, Any]:
+    @property
+    def tags(self) -> tuple[Tag, ...]:
+        """Return independent visibility, grayout and value tags in display order."""
+        tags = []
+        if self.state.visibility == "hidden":
+            tags.append(Tag.HIDDEN)
+        elif self.state.visibility == "unknown":
+            tags.append(Tag.HIDDEN_UNKNOWN)
+        if self.state.grayout == "yes":
+            tags.append(Tag.GRAYED)
+        elif self.state.grayout == "unknown":
+            tags.append(Tag.GRAYED_UNKNOWN)
+        if self.value is None:
+            tags.append(Tag.MISSING)
+        return tuple(tags)
+
+    def to_dict(self, access: str) -> dict[str, Any]:
         """Prepare a JSON record with a hexadecimal byte offset."""
         return {
             "variable": self.variable.name,
@@ -210,6 +239,7 @@ class Setting:
             "form_path": self.form_path,
             "visibility": self.state.visibility,
             "grayout": self.state.grayout,
+            "assumed_access": None if access == "auto" else access,
         }
 
 
@@ -229,6 +259,7 @@ class IfrContext:
     varstores: dict[int, VarId]
     qmap: dict[int, QuestionRef]
     efivars: EfiVars
+    condition_vars: EfiVars
 
 
 @dataclass
@@ -484,7 +515,7 @@ def read_store_value(text: str, ctx: IfrContext) -> int | None:
     width = GET_WIDTHS.get(int(match[3], 16))
     if var is None or width is None:
         return None
-    return read_value(ctx.efivars.get(var), int(match[2], 16), width)
+    return read_value(ctx.condition_vars.get(var), int(match[2], 16), width)
 
 
 def eval_question_expr(node: IfrNode, ctx: IfrContext) -> int | None:
@@ -492,7 +523,7 @@ def eval_question_expr(node: IfrNode, ctx: IfrContext) -> int | None:
 
     def qval(qid: int) -> int | None:
         qref = ctx.qmap.get(qid)
-        return None if qref is None else read_value(ctx.efivars.get(qref.var), qref.offset, qref.nbytes)
+        return None if qref is None else read_value(ctx.condition_vars.get(qref.var), qref.offset, qref.nbytes)
 
     if node.op == "QuestionRef1":
         qm = QUESTION_REF1_RE.match(node.text)
@@ -651,20 +682,26 @@ def collect_formset(formset: IfrNode, ctx: IfrContext) -> Iterator[Setting]:
                 yield setting
 
 
-def decode_all_settings(ifr_texts: list[str], efivars: EfiVars) -> Iterator[Setting]:
+def decode_all_settings(ifr_texts: list[str], efivars: EfiVars, access: str) -> Iterator[Setting]:
     """Decode each FormSet independently so local identifiers cannot collide."""
+    condition_vars = efivars
+    if access != "auto":
+        condition_vars = efivars | {SYSTEM_ACCESS_VAR: bytes([ACCESS_LEVEL_VALUES[access]])}
     for txt in ifr_texts:
         for formset in parse_ifr_tree(txt):
             if formset.op != "FormSet":
                 continue
             varstores = collect_varstores(formset)
-            ctx = IfrContext(varstores, index_questions(formset.children, varstores), efivars)
+            ctx = IfrContext(varstores, index_questions(formset.children, varstores), efivars, condition_vars)
             yield from collect_formset(formset, ctx)
 
 
 def parse_csv_items(values: list[str], allowed: frozenset[str] | None, flag: str) -> set[str]:
     """Normalize repeated comma-separated arguments and reject unsupported choices."""
-    items = {part.strip().casefold() for v in values for part in v.split(",") if part.strip()}
+    items = {part.strip().casefold() for v in values for part in v.split(",")}
+    if "" in items:
+        msg = f"{flag} requires non-empty items"
+        raise UefiToolError(msg)
     if allowed is not None:
         invalid = sorted(items - allowed)
         if invalid:
@@ -673,34 +710,57 @@ def parse_csv_items(values: list[str], allowed: frozenset[str] | None, flag: str
     return items
 
 
-def filter_settings(
-    rows: Iterable[Setting],
-    include: set[str],
-    exclude: set[str],
-    tabs: set[str],
-    search: str | None,
-) -> Iterator[Setting]:
-    """Filter individual menu paths before choosing among duplicate settings."""
-    if "all" in include:
-        include = include | {"hidden", "missing"}
-    needle = search.casefold() if search else None
+@dataclass(frozen=True)
+class Filters:
+    """Normalized CLI selection, with shortcuts expanded and exclusions applied last."""
 
-    for row in rows:
-        if row.state.visibility == "hidden" and "hidden" not in include:
-            continue
-        if row.value is None and "missing" not in include:
-            continue
-        if row.state.visibility in exclude or (row.value is None and "missing" in exclude):
-            continue
-        if row.state.grayout == "unknown" and "unknown" in exclude:
-            continue
-        if row.state.grayout == "yes" and "grayout" in exclude:
-            continue
-        if tabs and (row.top_tab or "").casefold() not in tabs:
-            continue
-        if needle and needle not in row.prompt.casefold() and needle not in "/".join(row.form_path).casefold():
-            continue
-        yield row
+    tabs: frozenset[str]
+    excluded: frozenset[Tag]
+    search: str
+
+    @classmethod
+    def from_args(cls, args: argparse.Namespace) -> Filters:
+        """Validate independent tab and tag selections before extracting the ROM."""
+        if args.show_all and (args.include or args.tabs):
+            msg = "--all cannot be combined with --include or --tabs"
+            raise UefiToolError(msg)
+        tabs = parse_csv_items(args.tabs or [DEFAULT_TAB], None, "--tabs")
+        include = parse_csv_items(args.include, frozenset({"hidden", "missing", "all"}), "--include")
+        exclude = parse_csv_items(args.exclude, frozenset(tag.value for tag in Tag), "--exclude")
+        included = DEFAULT_EXCLUDED if args.show_all or "all" in include else frozenset(map(Tag, include))
+        return cls(
+            tabs=frozenset() if args.show_all or "all" in tabs else frozenset(tabs),
+            excluded=(DEFAULT_EXCLUDED - included) | frozenset(map(Tag, exclude)),
+            search=(args.search or "").casefold(),
+        )
+
+    def matching_paths(self, rows: Iterable[Setting]) -> Iterator[Setting]:
+        """Restrict candidate paths and report unknown tabs even when the search misses."""
+        available: set[str] = set()
+        for row in rows:
+            if row.top_tab:
+                available.add(row.top_tab)
+            if self.tabs and (row.top_tab or "").casefold() not in self.tabs:
+                continue
+            if (
+                self.search
+                and self.search not in row.prompt.casefold()
+                and self.search not in "/".join(row.form_path).casefold()
+            ):
+                continue
+            yield row
+        unknown = self.tabs - {name.casefold() for name in available}
+        if unknown and available:
+            msg = f"unknown tab(s): {', '.join(sorted(unknown))}. Available: {', '.join(sorted(available))}; use --tabs all"
+            raise UefiToolError(msg)
+
+    def select(self, rows: Iterable[Setting], *, per_path: bool) -> list[Setting]:
+        """Filter tree paths individually, but judge JSON settings by their best matching path."""
+        paths = self.matching_paths(rows)
+        if per_path:
+            matches = (row for row in paths if row.prompt.strip() and self.excluded.isdisjoint(row.tags))
+            return deduplicate(matches, per_path=True)
+        return [row for row in deduplicate(paths, per_path=False) if self.excluded.isdisjoint(row.tags)]
 
 
 def deduplicate(rows: Iterable[Setting], *, per_path: bool) -> list[Setting]:
@@ -717,25 +777,17 @@ def deduplicate(rows: Iterable[Setting], *, per_path: bool) -> list[Setting]:
 def format_setting_line(row: Setting) -> str:
     """Format a setting with its label or raw value and applicable state tags."""
     val = row.value_text or (str(row.value) if row.value is not None else "(missing)")
-    tags: list[str] = []
-    if row.state.visibility == "hidden":
-        tags.append("[H]")
-    elif row.state.visibility == "unknown":
-        tags.append("[U]")
-    if row.state.grayout == "yes":
-        tags.append("[G]")
-    elif row.state.grayout == "unknown":
-        tags.append("[G?]")
-    if row.value is None:
-        tags.append("[M]")
-    suffix = f" {''.join(tags)}" if tags else ""
+    tags = "".join(TAG_LABELS[tag][0] for tag in row.tags)
+    suffix = f" {tags}" if tags else ""
     return f"{row.prompt} = {val}{suffix}"
 
 
-def format_tree(rows: list[Setting]) -> str:
+def format_tree(rows: list[Setting], access: str) -> str:
     """Render the tag legend followed by nested menus or an empty-result message."""
+    note = "auto (no assumption)" if access == "auto" else f"{access} (assumed)"
+    lines = [TREE_LEGEND, f"# Access: {note}"]
     if not rows:
-        return f"{TREE_LEGEND}\nNo matching settings.\n"
+        return "\n".join([*lines, "No matching settings.", ""])
 
     root = TreeNode()
     for row in rows:
@@ -743,8 +795,6 @@ def format_tree(rows: list[Setting]) -> str:
         for segment in row.form_path:
             cur = cur.children.setdefault(segment or "(unnamed)", TreeNode())
         cur.settings.append(row)
-
-    lines: list[str] = [TREE_LEGEND]
 
     def render(node: TreeNode, depth: int) -> None:
         indent = "  " * depth
@@ -761,17 +811,18 @@ def build_parser() -> argparse.ArgumentParser:
     """Define the CLI options, defaults and usage examples."""
     parser = argparse.ArgumentParser(
         description=(
-            "Decode current Linux UEFI settings. By default, show the Settings tab as a normal user, "
+            "Decode current Linux UEFI settings. By default, show the Settings tab assuming admin access, "
             "omit hidden and missing settings, but keep unknown and grayed-out ones. "
-            "Visibility is estimated from IFR, not the vendor GUI."
+            "Visibility is estimated from local IFR references starting at each FormSet's first form, "
+            "not the vendor GUI. For firmware without a Settings tab, use --tabs all."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Examples:\n"
             "  %(prog)s E7E03IMS.1I0 --search wake\n"
             "  %(prog)s E7E03IMS.1I0 -a -f json -o settings.json\n"
-            "  %(prog)s E7E03IMS.1I0 --include hidden --exclude visible,unknown\n"
-            "  %(prog)s E7E03IMS.1I0 --access admin --search memory"
+            "  %(prog)s E7E03IMS.1I0 --include hidden --exclude grayed,grayed-unknown\n"
+            "  %(prog)s E7E03IMS.1I0 --access auto --search memory"
         ),
     )
     parser.add_argument("firmware", type=Path, help="Path to BIOS/UEFI firmware binary (e.g. E7E03IMS.1I0)")
@@ -780,7 +831,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--format",
         choices=("tree", "json"),
         default="tree",
-        help="Tree shows each menu path (default); JSON shows one best matching path per setting",
+        help="Tree filters named paths individually (default); JSON includes unnamed questions and applies "
+        "tag filters to the best path per setting within the selected tabs and search results.",
     )
     parser.add_argument("-o", "--output", type=Path, help="Write output to file (default: stdout)")
     parser.add_argument(
@@ -789,8 +841,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="NAMES",
         help=(
-            "Filter by top-level BIOS tab(s), comma-separated or repeatable (e.g. Settings,Overclocking). "
-            "Default: Settings, or all tabs with -a / --include all"
+            "Filter by top-level BIOS tab(s), comma-separated or repeatable (e.g. Settings,Overclocking), "
+            "or 'all' for every tab (default: Settings)"
         ),
     )
     parser.add_argument(
@@ -800,7 +852,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="ITEMS",
         help=(
             "Include extra categories: hidden, missing, all (comma-separated or repeatable). "
-            "all also shows every tab unless --tabs is given"
+            "all means hidden and missing; it does not change tabs"
         ),
     )
     parser.add_argument(
@@ -808,29 +860,26 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="ITEMS",
-        help=(
-            "Remove visible, hidden, missing, unknown or grayout (comma-separated or repeatable). "
-            "Unknown matches [U] or [G?]; grayout matches [G]."
-        ),
+        help="Exclude tags (comma-separated or repeatable; overrides --include): "
+        + ", ".join(f"{tag} {symbol}" for tag, (symbol, _) in TAG_LABELS.items()),
     )
     parser.add_argument(
         "-a",
         "--all",
-        dest="include",
-        action="append_const",
-        const="all",
-        help="Shortcut for --include all (hidden and missing, and all tabs unless --tabs is given)",
+        dest="show_all",
+        action="store_true",
+        help="Shortcut for --include all --tabs all; cannot be combined with --include or --tabs",
     )
     parser.add_argument(
         "--search", metavar="TEXT", help="Case-insensitive substring of a prompt or menu path (e.g. Settings/Advanced)"
     )
     parser.add_argument(
         "--access",
-        choices=sorted(ACCESS_LEVEL_VALUES),
+        choices=(*ACCESS_LEVEL_VALUES, "auto"),
         default=DEFAULT_ACCESS,
         help=(
-            "Assume the BIOS Access Level (SystemAccess, not readable from efivars; default: %(default)s). "
-            "Evaluates settings that are hidden or grayed out depending on user or administrator access."
+            "Assume SystemAccess for IFR conditions only (default: %(default)s). "
+            "auto uses the measured value or leaves it unknown."
         ),
     )
     parser.add_argument(
@@ -852,31 +901,19 @@ def run(args: argparse.Namespace) -> None:
         msg = "Output must not overwrite the input firmware. Choose a different -o path."
         raise UefiToolError(msg)
 
-    include = parse_csv_items(args.include, INCLUDE_CHOICES, "--include")
-    exclude = parse_csv_items(args.exclude, EXCLUDE_CHOICES, "--exclude")
-    if args.tabs is not None:
-        tabs = parse_csv_items(args.tabs, None, "--tabs")
-    elif "all" in include:
-        tabs = set()  # No tab filter: show every top-level tab.
-    else:
-        tabs = set(DEFAULT_TABS)
-
+    filters = Filters.from_args(args)
     uefiextract = find_tool("uefiextract")
     ifrextractor = find_tool("ifrextractor")
-    allow_missing = "missing" not in exclude and bool(include & {"missing", "all"})
-    efivars = load_efivars(args.efivars, allow_missing=allow_missing)
-    if args.access:
-        efivars[SYSTEM_ACCESS_VAR] = bytes([ACCESS_LEVEL_VALUES[args.access]])
-        print(f"Assuming SystemAccess={args.access} (--access); not read from firmware.", file=sys.stderr)
+    efivars = load_efivars(args.efivars, allow_missing=Tag.MISSING not in filters.excluded)
     ifr_texts = extract_ifr_texts(args.firmware, uefiextract, ifrextractor)
 
-    matches = filter_settings(decode_all_settings(ifr_texts, efivars), include, exclude, tabs, args.search)
-    rows = deduplicate(matches, per_path=args.format == "tree")
+    settings = decode_all_settings(ifr_texts, efivars, args.access)
+    rows = filters.select(settings, per_path=args.format == "tree")
     if args.format == "tree":
-        out_text = format_tree(rows)
+        out_text = format_tree(rows, args.access)
     else:
         ordered = sorted(rows, key=lambda s: (s.variable, s.offset))
-        out_text = json.dumps([r.to_dict() for r in ordered], ensure_ascii=False, indent=2) + "\n"
+        out_text = json.dumps([r.to_dict(args.access) for r in ordered], ensure_ascii=False, indent=2) + "\n"
 
     if args.output:
         args.output.write_text(out_text, encoding="utf-8")
