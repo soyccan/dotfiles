@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable, Iterator
 
 EFIVARS_DIR = Path("/sys/firmware/efi/efivars")
 ATTRIBUTE_HEADER_SIZE = 4  # each efivars file starts with a 4-byte attribute field
@@ -48,7 +48,6 @@ QUESTION_REF1_RE = re.compile(rf"QuestionRef1 QuestionId: {_HEX}")
 UINT_VAL_RE = re.compile(rf"Uint(?:8|16|32|64) Value: {_INT}")
 
 CONDITION_OPS = frozenset({"SuppressIf", "GrayOutIf", "DisableIf"})
-ITEM_OPS = frozenset({"Ref", "OneOf", "CheckBox", "Numeric"})
 QUESTION_OPS = frozenset({"OneOf", "CheckBox", "Numeric", "String", "Password", "OrderedList"})
 UINT_OPS = frozenset({"Uint8", "Uint16", "Uint32", "Uint64"})
 QUESTION_EXPR_OPS = frozenset({"QuestionRef1", "EqIdVal", "EqIdValList"})
@@ -85,12 +84,11 @@ INSTALL_HINTS = {
 }
 
 TREE_LEGEND = (
-    "# Tags: [H] hidden from BIOS menu, [U] visibility unknown (volatile/unreadable condition), "
-    "[G] grayed out, [M] efivar missing/unreadable"
+    "# Tags: [H] hidden or unreachable in IFR, [U] visibility unknown, [G] grayed out, [M] efivar missing/unreadable"
 )
 
 INCLUDE_CHOICES = frozenset({"hidden", "missing", "all"})
-EXCLUDE_CHOICES = frozenset({"unknown", "grayout"})
+EXCLUDE_CHOICES = frozenset({"visible", "hidden", "missing", "unknown", "grayout"})
 
 Visibility = Literal["visible", "unknown", "hidden"]
 GrayOutState = Literal["no", "yes", "unknown"]
@@ -122,6 +120,31 @@ class SettingKey(NamedTuple):
     variable: str
     offset: int
     prompt: str
+    path: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class MenuState:
+    visibility: Visibility = "visible"
+    grayout: GrayOutState = "no"
+
+    @property
+    def rank(self) -> tuple[int, int]:
+        return VIS_RANK[self.visibility], GRAYOUT_RANK[self.grayout]
+
+    def merge(self, other: MenuState) -> MenuState:
+        """An enclosing restriction applies even when a child has no restrictions."""
+        return MenuState(
+            min(self.visibility, other.visibility, key=VIS_RANK.__getitem__),
+            min(self.grayout, other.grayout, key=GRAYOUT_RANK.__getitem__),
+        )
+
+    def apply(self, op: str, condition: bool | None) -> MenuState:
+        if condition is False:
+            return self
+        if op == "GrayOutIf":
+            return self.merge(MenuState(grayout="yes" if condition else "unknown"))
+        return self.merge(MenuState(visibility="hidden" if condition else "unknown"))
 
 
 @dataclass(frozen=True)
@@ -135,8 +158,7 @@ class Setting:
     value_text: str
     options: list[Option]
     form_path: list[str]
-    visibility: Visibility
-    grayout: GrayOutState
+    state: MenuState
 
     @property
     def top_tab(self) -> str | None:
@@ -153,8 +175,8 @@ class Setting:
             "value_text": self.value_text,
             "options": self.options,
             "form_path": self.form_path,
-            "visibility": self.visibility,
-            "grayout": self.grayout,
+            "visibility": self.state.visibility,
+            "grayout": self.state.grayout,
         }
 
 
@@ -188,8 +210,19 @@ class TreeNode:
     settings: list[Setting] = field(default_factory=list)
 
 
-def state_rank(vis: Visibility, gray: GrayOutState) -> tuple[int, int]:
-    return (VIS_RANK[vis], GRAYOUT_RANK[gray])
+@dataclass(frozen=True)
+class Form:
+    title: str
+    node: IfrNode
+    state: MenuState
+
+
+@dataclass(frozen=True)
+class MenuPath:
+    form_id: int
+    titles: list[str]
+    state: MenuState
+    ancestors: frozenset[int] = frozenset()
 
 
 def find_tool(name: str) -> str:
@@ -435,43 +468,27 @@ def eval_expr_node(expr_root: IfrNode, ctx: IfrContext) -> bool | None:
     return bool(stack[0]) if (len(stack) == 1 and stack[0] is not None) else None
 
 
-def combine_visibility(current: Visibility, suppressed: bool | None) -> Visibility:
-    if current == "hidden" or suppressed is True:
-        return "hidden"
-    if current == "unknown" or suppressed is None:
-        return "unknown"
-    return "visible"
-
-
-def combine_grayout(current: GrayOutState, cond: bool | None) -> GrayOutState:
-    if current == "yes" or cond is True:
-        return "yes"
-    if current == "unknown" or cond is None:
-        return "unknown"
-    return "no"
-
-
-def collect_option_nodes(nodes: list[IfrNode], ctx: IfrContext) -> list[IfrNode]:
-    """Collect active OneOfOption nodes, skipping options inside SuppressIf/DisableIf blocks that evaluate True."""
-    found: list[IfrNode] = []
+def walk_scope(
+    nodes: list[IfrNode], ctx: IfrContext, state: MenuState = MenuState()
+) -> Iterator[tuple[IfrNode, MenuState]]:
+    """Unwrap conditions at one IFR level, preserving the state of each child."""
     for node in nodes:
-        if node.op == "OneOfOption":
-            found.append(node)
-        elif node.op in CONDITION_OPS:
-            has_expr = bool(node.children) and node.children[0].op in EXPRESSION_OPS
-            body = node.children[1:] if has_expr else node.children
-            if node.op in {"SuppressIf", "DisableIf"} and has_expr and eval_expr_node(node.children[0], ctx) is True:
-                continue
-            found.extend(collect_option_nodes(body, ctx))
-    return found
+        if node.op not in CONDITION_OPS:
+            yield node, state
+            continue
+        body = node.children
+        condition = None
+        if body and body[0].op in EXPRESSION_OPS:
+            condition = eval_expr_node(body[0], ctx)
+            body = body[1:]
+        yield from walk_scope(body, ctx, state.apply(node.op, condition))
 
 
 def decode_question_node(
     node: IfrNode,
     ctx: IfrContext,
     path: list[str],
-    visibility: Visibility,
-    grayout: GrayOutState,
+    state: MenuState,
 ) -> Setting | None:
     varref = parse_varref(node.text, ctx.varstores)
     pm = PROMPT_RE.match(node.text)
@@ -482,7 +499,8 @@ def decode_question_node(
 
     opts = [
         Option(mo.group(1), int(mo.group(2), 0))
-        for child in collect_option_nodes(node.children, ctx)
+        for child, option_state in walk_scope(node.children, ctx)
+        if option_state.visibility != "hidden"
         if (mo := OPTION_RE.match(child.text))
     ]
     raw_val = read_value(ctx.efivars.payload(var), voff, max(1, bits // 8))
@@ -496,113 +514,57 @@ def decode_question_node(
         value_text=describe_value(kind, raw_val, opts),
         options=opts,
         form_path=path,
-        visibility=visibility,
-        grayout=grayout,
+        state=state,
     )
 
 
-def walk_form_items(
-    nodes: list[IfrNode],
-    ctx: IfrContext,
-    visibility: Visibility,
-    grayout: GrayOutState,
-) -> list[tuple[IfrNode, Visibility, GrayOutState]]:
-    items: list[tuple[IfrNode, Visibility, GrayOutState]] = []
-    for node in nodes:
-        if node.op in CONDITION_OPS:
-            has_expr = bool(node.children) and node.children[0].op in EXPRESSION_OPS
-            cond = eval_expr_node(node.children[0], ctx) if has_expr else None
-            body = node.children[1:] if has_expr else node.children
-            if node.op in {"SuppressIf", "DisableIf"}:
-                items.extend(walk_form_items(body, ctx, combine_visibility(visibility, cond), grayout))
-            else:
-                items.extend(walk_form_items(body, ctx, visibility, combine_grayout(grayout, cond)))
-        elif node.op in ITEM_OPS:
-            items.append((node, visibility, grayout))
-    return items
-
-
-def index_forms(nodes: list[IfrNode]) -> dict[int, tuple[str, IfrNode]]:
-    forms: dict[int, tuple[str, IfrNode]] = {}
-    for node in nodes:
-        if node.op == "Form" and (fm := FORM_RE.match(node.text)):
-            forms[int(fm.group(1), 16)] = (fm.group(2), node)
-        elif node.op in CONDITION_OPS:
-            forms.update(index_forms(node.children))
-    return forms
-
-
-def record_setting(rows: dict[SettingKey, Setting], setting: Setting | None) -> None:
-    if setting is None:
+def walk_paths(forms: dict[int, Form], ctx: IfrContext) -> Iterator[MenuPath]:
+    """Keep alternate paths until filtering. Only a link back to an ancestor is a cycle."""
+    if not forms:
         return
-    key = SettingKey(setting.variable, setting.offset, setting.prompt)
-    existing = rows.get(key)
-    if existing is None or state_rank(setting.visibility, setting.grayout) > state_rank(
-        existing.visibility, existing.grayout
-    ):
-        rows[key] = setting
-
-
-def collect_orphan_forms(
-    forms: dict[int, tuple[str, IfrNode]],
-    visited: set[int],
-    root_title: str,
-    ctx: IfrContext,
-    rows: dict[SettingKey, Setting],
-) -> None:
-    for fid, (title, node) in forms.items():
-        if fid in visited:
-            continue
-        path = [root_title, ORPHAN_TAB, title]
-        for item, _, gray in walk_form_items(node.children, ctx, "hidden", "no"):
-            if item.op != "Ref":
-                record_setting(rows, decode_question_node(item, ctx, path, "hidden", gray))
-
-
-def collect_formset(formset: IfrNode, ctx: IfrContext, rows: dict[SettingKey, Setting]) -> None:
-    """Single-pass BFS from the FormSet's root form, preferring visible and non-grayed paths."""
-    forms = index_forms(formset.children)
-    root_fid = next(iter(forms), None)
-    if root_fid is None:
-        return
-
-    best_rank: dict[int, tuple[int, int]] = {root_fid: state_rank("visible", "no")}
-    queue: deque[tuple[int, list[str], Visibility, GrayOutState]] = deque(
-        [(root_fid, [forms[root_fid][0]], "visible", "no")]
-    )
+    root_id = next(iter(forms))
+    root = forms[root_id]
+    queue = deque([MenuPath(root_id, [root.title], root.state)])
+    reached: set[int] = set()
     while queue:
-        fid, path, form_vis, form_gray = queue.popleft()
-        if state_rank(form_vis, form_gray) < best_rank[fid]:
-            continue
-        for item, vis, gray in walk_form_items(forms[fid][1].children, ctx, form_vis, form_gray):
-            if item.op != "Ref":
-                record_setting(rows, decode_question_node(item, ctx, path, vis, gray))
-                continue
-            rm = REF_FORM_RE.match(item.text)
-            if not rm:
-                continue
-            target_fid = int(rm.group(2), 16)
-            if target_fid not in forms:
-                continue
-            rank = state_rank(vis, gray)
-            if target_fid not in best_rank or rank > best_rank[target_fid]:
-                best_rank[target_fid] = rank
-                target_title = forms[target_fid][0] or rm.group(1)
-                queue.append((target_fid, [*path, target_title], vis, gray))
+        path = queue.popleft()
+        reached.add(path.form_id)
+        yield path
+        ancestors = path.ancestors | {path.form_id}
+        for item, state in walk_scope(forms[path.form_id].node.children, ctx, path.state):
+            if ref := REF_FORM_RE.match(item.text):
+                target = int(ref[2], 16)
+                if target in forms and target not in ancestors:
+                    form = forms[target]
+                    titles = [*path.titles, form.title or ref[1]]
+                    queue.append(MenuPath(target, titles, state.merge(form.state), ancestors))
 
-    collect_orphan_forms(forms, set(best_rank), forms[root_fid][0], ctx, rows)
+    for fid, form in forms.items():
+        if fid not in reached:
+            titles = [root.title, ORPHAN_TAB, form.title]
+            yield MenuPath(fid, titles, MenuState("hidden", form.state.grayout))
 
 
-def decode_all_settings(ifr_texts: list[str], efivars: EfiVars) -> list[Setting]:
-    rows: dict[SettingKey, Setting] = {}
+def collect_formset(formset: IfrNode, ctx: IfrContext) -> Iterator[Setting]:
+    forms = {
+        int(match[1], 16): Form(match[2], node, state)
+        for node, state in walk_scope(formset.children, ctx)
+        if (match := FORM_RE.match(node.text))
+    }
+    for path in walk_paths(forms, ctx):
+        for item, state in walk_scope(forms[path.form_id].node.children, ctx, path.state):
+            if setting := decode_question_node(item, ctx, path.titles, state):
+                yield setting
+
+
+def decode_all_settings(ifr_texts: list[str], efivars: EfiVars) -> Iterator[Setting]:
     for txt in ifr_texts:
         varstores = collect_varstores(txt)
         roots = parse_ifr_tree(txt)
         ctx = IfrContext(varstores=varstores, qmap=index_questions(roots, varstores), efivars=efivars)
         for formset in roots:
             if formset.op == "FormSet":
-                collect_formset(formset, ctx, rows)
-    return list(rows.values())
+                yield from collect_formset(formset, ctx)
 
 
 def parse_csv_items(values: list[str], allowed: frozenset[str] | None, flag: str) -> set[str]:
@@ -616,42 +578,51 @@ def parse_csv_items(values: list[str], allowed: frozenset[str] | None, flag: str
 
 
 def filter_settings(
-    rows: list[Setting],
+    rows: Iterable[Setting],
     include: set[str],
     exclude: set[str],
     tabs: set[str],
     search: str | None,
-) -> list[Setting]:
+) -> Iterator[Setting]:
     if "all" in include:
         include = include | {"hidden", "missing"}
     needle = search.casefold() if search else None
 
-    result: list[Setting] = []
     for row in rows:
-        if row.visibility == "hidden" and "hidden" not in include:
+        if row.state.visibility == "hidden" and "hidden" not in include:
             continue
         if row.value is None and "missing" not in include:
             continue
-        if row.visibility == "unknown" and "unknown" in exclude:
+        if row.state.visibility in exclude or (row.value is None and "missing" in exclude):
             continue
-        if row.grayout == "yes" and "grayout" in exclude:
+        if row.state.grayout == "yes" and "grayout" in exclude:
             continue
         if tabs and (row.top_tab or "").casefold() not in tabs:
             continue
         if needle and needle not in row.prompt.casefold() and not any(needle in p.casefold() for p in row.form_path):
             continue
-        result.append(row)
-    return result
+        yield row
+
+
+def deduplicate(rows: Iterable[Setting], *, per_path: bool) -> list[Setting]:
+    """Tree keeps each matching path; JSON keeps the best matching path per setting."""
+    best: dict[SettingKey, Setting] = {}
+    for row in rows:
+        path = tuple(row.form_path) if per_path else ()
+        key = SettingKey(row.variable, row.offset, row.prompt, path)
+        if key not in best or row.state.rank > best[key].state.rank:
+            best[key] = row
+    return list(best.values())
 
 
 def format_setting_line(row: Setting) -> str:
     val = row.value_text or (str(row.value) if row.value is not None else "(missing)")
     tags: list[str] = []
-    if row.visibility == "hidden":
+    if row.state.visibility == "hidden":
         tags.append("[H]")
-    elif row.visibility == "unknown":
+    elif row.state.visibility == "unknown":
         tags.append("[U]")
-    if row.grayout == "yes":
+    if row.state.grayout == "yes":
         tags.append("[G]")
     if row.value is None:
         tags.append("[M]")
@@ -682,11 +653,25 @@ def format_tree(rows: list[Setting]) -> str:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Decode current Linux UEFI settings from a firmware binary.",
+        description=(
+            "Decode current Linux UEFI settings. By default, omit hidden and missing settings, "
+            "but keep unknown and grayed-out ones. Visibility is estimated from IFR, not the vendor GUI."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  %(prog)s E7E03IMS.1I0 --tabs Settings --search wake\n"
+            "  %(prog)s E7E03IMS.1I0 -a -f json -o settings.json\n"
+            "  %(prog)s E7E03IMS.1I0 --include hidden --exclude visible,unknown"
+        ),
     )
     parser.add_argument("firmware", type=Path, help="Path to BIOS/UEFI firmware binary (e.g. E7E03IMS.1I0)")
     parser.add_argument(
-        "-f", "--format", choices=("json", "tree"), default="json", help="Output format (default: json)"
+        "-f",
+        "--format",
+        choices=("tree", "json"),
+        default="tree",
+        help="Tree shows each menu path (default); JSON shows one best matching path per setting",
     )
     parser.add_argument("-o", "--output", type=Path, help="Write output to file (default: stdout)")
     parser.add_argument(
@@ -708,9 +693,16 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="ITEMS",
-        help="Exclude categories: unknown, grayout (comma-separated or repeatable)",
+        help="Remove visible, hidden, missing, unknown or grayout after inclusion (comma-separated or repeatable)",
     )
-    parser.add_argument("-a", "--all", action="store_true", help="Shortcut for --include hidden")
+    parser.add_argument(
+        "-a",
+        "--all",
+        dest="include",
+        action="append_const",
+        const="all",
+        help="Shortcut for --include all (hidden and missing)",
+    )
     parser.add_argument("--search", metavar="TEXT", help="Case-insensitive substring match on prompt or menu path")
     parser.add_argument("--efivars", type=Path, default=EFIVARS_DIR, help="Path to efivars directory")
     return parser
@@ -722,8 +714,6 @@ def run(args: argparse.Namespace) -> None:
         raise UefiToolError(msg)
 
     include = parse_csv_items(args.include, INCLUDE_CHOICES, "--include")
-    if args.all:
-        include.add("hidden")
     exclude = parse_csv_items(args.exclude, EXCLUDE_CHOICES, "--exclude")
     tabs = parse_csv_items(args.tabs, None, "--tabs")
 
@@ -732,7 +722,8 @@ def run(args: argparse.Namespace) -> None:
     efivars = load_efivars(args.efivars)
     ifr_texts = extract_ifr_texts(args.firmware, uefiextract, ifrextractor)
 
-    rows = filter_settings(decode_all_settings(ifr_texts, efivars), include, exclude, tabs, args.search)
+    matches = filter_settings(decode_all_settings(ifr_texts, efivars), include, exclude, tabs, args.search)
+    rows = deduplicate(matches, per_path=args.format == "tree")
     if args.format == "tree":
         out_text = format_tree(rows)
     else:
